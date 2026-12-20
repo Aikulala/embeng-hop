@@ -109,7 +109,7 @@ sendiri di-disallow dari VPN + socket tunnel di-`protect()`, jadi
 socket tunnel bebas routing loop. Domain server di-resolve
 `getaddrinfo` `AF_UNSPEC` (socket ikut family hasil resolve), aman di
 seluler IPv6-only/NAT64. CI membangun client arm64 + JNI + libhoptun
-+ APK debug. Versi tampil di UI: 0.1.0-hop10. APK belum pernah dites
++ APK debug. Versi tampil di UI: 0.1.0-hop11. APK belum pernah dites
 di HP; CI hijau = bukti compile, bukan bukti VPN jalan.
 Panel log membedakan `SESSION_NEW` (sid dibuat lokal) dari
 `SESSION_OK ... balasan_valid_pertama` (paket AEAD valid pertama
@@ -118,12 +118,14 @@ dari server benar-benar diterima), plus baris `UDP_STATS` tiap
 drop_aead drop_sid drop_replay port_lokal port_tujuan`.
 `udp_rx=0` = balasan hilang di jalur/socket; `udp_rx>0` dengan
 `drop_*` naik = paket sampai tapi dibuang client.
-Hop10: default `fixed_port = 443` — client kirim ke UDP 443 tetap,
-tanpa port hopping dan tanpa rebind socket lokal (mapping NAT stabil);
-server tetap listen internal 19443, nftables redirect 443 -> 19443
-(range hop lama tetap di-redirect buat kompatibilitas). Mode hop lama
-hanya bila `port_range` diset eksplisit (mematikan fixed_port) atau
-`fixed_port = 0`. Di VPS, panel firewall wajib membuka UDP 443.
+Hop11: port hopping kembali jadi default — client kirim ke
+`embeng.biz.id` (domain, bukan IP VPS) port acak 20000-31999 dengan
+rebind socket lokal tiap hop; server tetap listen internal 19443,
+nftables redirect 20000-31999 (dan 443 buat kompatibilitas) ->
+19443. Panel firewall wajib membuka UDP 20000-31999. Mode tetap
+hanya bila `fixed_port` diset eksplisit. `UDP_STATS` kini juga
+memuat `tx_errno`/`tx_err_reason`, dan kegagalan kirim dicetak
+rate-limited sebagai `UDP_TX_ERR reason=... errno=...`.
 
 ## Batasan jujur
 
