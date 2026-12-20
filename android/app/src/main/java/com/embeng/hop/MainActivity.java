@@ -89,7 +89,7 @@ public class MainActivity extends AppCompatActivity {
         root.addView(title);
 
         TextView ver = new TextView(this);
-        ver.setText("versi 0.1.0-hop9 • UDP VPN port-hopping");
+        ver.setText("versi 0.1.0-hop10 • UDP VPN port 443 tetap");
         ver.setGravity(Gravity.CENTER);
         ver.setTextColor(Color.parseColor("#AAAAAA"));
         root.addView(ver);
@@ -192,7 +192,7 @@ public class MainActivity extends AppCompatActivity {
         vpnSwitch.setEnabled(!run && !starting);
         if (!starting) {
             status.setText(HopVpnService.running
-                    ? "VPN jalan: TUN -> SOCKS5 lokal -> server (hop 20000-31999)"
+                    ? "VPN jalan: TUN -> SOCKS5 lokal -> server (UDP 443 tetap)"
                     : HopSocksService.running
                     ? "SOCKS5-only jalan di 127.0.0.1:"
                         + socksInput.getText().toString().trim()
@@ -280,7 +280,8 @@ public class MainActivity extends AppCompatActivity {
                     w.write("server = " + server + "\n");
                     w.write("psk = " + psk + "\n");
                     w.write("socks = 127.0.0.1:" + socksPort + "\n");
-                    w.write("port_range = 20000-31999\n");
+                    w.write("fixed_port = 443\n");
+                    w.write("rebind_local_port = false\n");
                     w.write("mtu = 700\n");
                     w.write("kcp_mtu = 600\n");
                     w.write("pad = 0-16\n");
