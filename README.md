@@ -106,10 +106,10 @@ menolak SOCKS5 tujuan IPv6 seketika (TCP host-unreachable, UDP drop
 lokal) agar aplikasi langsung fallback IPv4; IPv6 tidak diteruskan
 ke VPS, dan TUN IPv6 gagal = start batal (bukan bocor). Aplikasi
 sendiri di-disallow dari VPN + socket tunnel di-`protect()`, jadi
-rebind port hopping bebas routing loop. Domain server di-resolve
+socket tunnel bebas routing loop. Domain server di-resolve
 `getaddrinfo` `AF_UNSPEC` (socket ikut family hasil resolve), aman di
 seluler IPv6-only/NAT64. CI membangun client arm64 + JNI + libhoptun
-+ APK debug. Versi tampil di UI: 0.1.0-hop9. APK belum pernah dites
++ APK debug. Versi tampil di UI: 0.1.0-hop10. APK belum pernah dites
 di HP; CI hijau = bukti compile, bukan bukti VPN jalan.
 Panel log membedakan `SESSION_NEW` (sid dibuat lokal) dari
 `SESSION_OK ... balasan_valid_pertama` (paket AEAD valid pertama
@@ -118,6 +118,12 @@ dari server benar-benar diterima), plus baris `UDP_STATS` tiap
 drop_aead drop_sid drop_replay port_lokal port_tujuan`.
 `udp_rx=0` = balasan hilang di jalur/socket; `udp_rx>0` dengan
 `drop_*` naik = paket sampai tapi dibuang client.
+Hop10: default `fixed_port = 443` — client kirim ke UDP 443 tetap,
+tanpa port hopping dan tanpa rebind socket lokal (mapping NAT stabil);
+server tetap listen internal 19443, nftables redirect 443 -> 19443
+(range hop lama tetap di-redirect buat kompatibilitas). Mode hop lama
+hanya bila `port_range` diset eksplisit (mematikan fixed_port) atau
+`fixed_port = 0`. Di VPS, panel firewall wajib membuka UDP 443.
 
 ## Batasan jujur
 
