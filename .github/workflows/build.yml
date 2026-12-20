@@ -71,6 +71,22 @@ jobs:
           cp embeng-hop-client-android-arm64 \
              android/app/src/main/jniLibs/arm64-v8a/libembenghop.so
           file embeng-hop-client-android-arm64
+      # libhoptun.so = hev-socks5-tunnel 2.11.0 (tag dipin) + bridge JNI
+      # kita. Tanpa continue-on-error: TUN adalah fitur inti APK.
+      - name: Build libhoptun.so (hev-socks5-tunnel 2.11.0)
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/26.1.10909125"
+          git clone --recursive --depth 1 --branch 2.11.0 \
+            https://github.com/heiher/hev-socks5-tunnel.git "$RUNNER_TEMP/hev-socks5-tunnel"
+          "$ANDROID_NDK_HOME/ndk-build" \
+            NDK_PROJECT_PATH="$GITHUB_WORKSPACE/android/tun2socks" \
+            NDK_APPLICATION_MK="$GITHUB_WORKSPACE/android/tun2socks/jni/Application.mk" \
+            APP_BUILD_SCRIPT="$GITHUB_WORKSPACE/android/tun2socks/jni/Android.mk" \
+            HEV_DIR="$RUNNER_TEMP/hev-socks5-tunnel"
+          cp android/tun2socks/libs/arm64-v8a/libhoptun.so \
+             android/app/src/main/jniLibs/arm64-v8a/libhoptun.so
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/
+          file android/app/src/main/jniLibs/arm64-v8a/libhoptun.so
       - uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: "8.7"
