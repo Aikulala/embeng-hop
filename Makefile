@@ -63,7 +63,7 @@ android-client:
 	@test -n "$(ANDROID_NDK_HOME)" || { echo "set ANDROID_NDK_HOME dulu"; exit 1; }
 	$(ANDROID_NDK_HOME)/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang \
 	    $(BASE) -Wno-unused-parameter -O2 -fPIE -pie -DHOP_DEFAULT_SERVER=0 \
-	    -o embeng-hop-client-android-arm64 tests/udp_shim.so src/main.c src/hop_wire.c \
+	    -o embeng-hop-client-android-arm64 src/main.c src/hop_wire.c \
 	    src/hop_config.c src/hop_engine.c \
 	    third_party/monocypher/monocypher.c third_party/ikcp/ikcp.c
 
