@@ -97,10 +97,10 @@ tidak ada eksekusi dari filesDir). Foreground service tipe
 `specialUse` + `POST_NOTIFICATIONS` runtime (Android 13-16).
 
 VPS murni **IPv4-only** (tanpa rule nftables IPv6, tanpa outbound
-IPv6 server): TUN 10.0.0.2/30 route 0.0.0.0/0, DNS lewat TUN hanya
-8.8.8.8 + 1.1.1.1 (bukan DNS64 operator), MTU TUN/hev **1200**
-(datagram wire 1280; payload UDP penuh + header frame/SOCKS +
-overhead wire masih muat, TCP dipecah KCP mtu 1100). IPv6 ditangkap
+IPv6 server): TUN 10.0.0.2/32 route 0.0.0.0/0, DNS lewat TUN hanya
+8.8.8.8 + 1.1.1.1 (bukan DNS64 operator), MTU TUN/hev **1280** (minimum IPv6; 1200 membuat Android menolak alamat fd00::2)
+(datagram wire 1280; TCP dipecah KCP mtu 1100, raw UDP
+mendekati ukuran penuh bisa kepotong di engine). IPv6 ditangkap
 ::/0 ke TUN dummy fd00::2/128 supaya tidak bocor, lalu engine client
 menolak SOCKS5 tujuan IPv6 seketika (TCP host-unreachable, UDP drop
 lokal) agar aplikasi langsung fallback IPv4; IPv6 tidak diteruskan
@@ -109,7 +109,7 @@ sendiri di-disallow dari VPN + socket tunnel di-`protect()`, jadi
 rebind port hopping bebas routing loop. Domain server di-resolve
 `getaddrinfo` `AF_UNSPEC` (socket ikut family hasil resolve), aman di
 seluler IPv6-only/NAT64. CI membangun client arm64 + JNI + libhoptun
-+ APK debug. Versi tampil di UI: 0.1.0-hop4. APK belum pernah dites
++ APK debug. Versi tampil di UI: 0.1.0-hop5. APK belum pernah dites
 di HP; CI hijau = bukti compile, bukan bukti VPN jalan.
 
 ## Batasan jujur
