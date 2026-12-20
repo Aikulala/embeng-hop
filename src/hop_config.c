@@ -12,7 +12,7 @@ void hop_config_defaults(hop_config *c, int is_server){
     c->listen_port = is_server ? 19443 : 1080;
     c->port_lo = 20000; c->port_hi = 31999;
     c->wire.mtu = 700;
-    c->wire.pad_min = 0; c->wire.pad_max = 64; c->wire.pad_buckets = 1;
+    c->wire.pad_min = 0; c->wire.pad_max = 16; c->wire.pad_buckets = 0;
     c->kcp_mtu = 600;
     c->kcp_nodelay = 1; c->kcp_interval = 50; c->kcp_resend = 0; c->kcp_nc = 0;
     c->kcp_sndwnd = 32; c->kcp_rcvwnd = 64;
