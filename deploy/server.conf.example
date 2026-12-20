@@ -1,7 +1,8 @@
 # /etc/embeng-hop/server.conf (chmod 600)
 psk = GANTI_64_HEX_DARI_openssl_rand_hex_32
 listen = 0.0.0.0:19443
-port_range = 20000-31999
+fixed_port = 443
+#port_range = 20000-31999
 mtu = 700
 kcp_mtu = 600
 pad = 0-16
