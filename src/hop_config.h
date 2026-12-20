@@ -28,6 +28,8 @@ struct hop_config {
     int  dns_timeout_ms;               /* server resolver worker */
     int  dns_delay_ms;                 /* diagnostik/test: tunda resolver */
     int  verbose;
+    char sni[256];            /* client mode 443: domain SNI (label saja) */
+    int  allow_insecure;      /* client mode 443: otomatis true dari UI */
 };
 
 void hop_config_defaults(hop_config *c, int is_server);

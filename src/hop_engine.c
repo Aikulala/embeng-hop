@@ -72,6 +72,9 @@ struct session {
     int seen_reply; /* paket AEAD valid pertama sudah diterima */
     buf_t kcp_in;
     stream_t *streams; assoc_t *assocs;
+    uint32_t frag_id; uint8_t frag_count, frag_got; uint16_t frag_mask;
+    uint8_t frag_buf[HOP_MAX_DATAGRAM + 64]; size_t frag_len[16]; uint64_t frag_ms;
+    uint32_t next_frag_id;
     uint64_t last_seen_ms;
     engine_t *eng;
     session_t *next;
@@ -737,13 +740,14 @@ static void handle_open(engine_t *e, session_t *s, uint32_t id,
                         const uint8_t *payload, size_t len){
     if(find_stream(s, id)) return;
     if(count_streams(s) >= e->cfg->max_streams_per_session){
-        logf_(e, "stream cap tercapai (%d)", e->cfg->max_streams_per_session);
+        log_always("stream cap tercapai (%d) count=%d", e->cfg->max_streams_per_session, count_streams(s));
         send_frame(s, FRAME_CLOSE, id, NULL, 0); return;
     }
-    struct sockaddr_storage sa; socklen_t sl = 0;
+    struct sockaddr_storage sa; memset(&sa, 0, sizeof sa); socklen_t sl = 0;
     char host[256]; uint16_t port = 0;
     int used = addr_parse(payload, len, &sa, &sl, host, sizeof host, &port);
     if(used < 0 || (size_t)used != len){
+        log_always("OPEN stream %u addr buruk used=%d len=%zu atyp=%u", id, used, len, len ? payload[0] : 0);
         send_frame(s, FRAME_CLOSE, id, NULL, 0); return;
     }
     if(payload[0] == 3){
@@ -766,12 +770,12 @@ static void handle_open(engine_t *e, session_t *s, uint32_t id,
         log_always("stream %u tujuan internal ditolak", id);
         send_frame(s, FRAME_CLOSE, id, NULL, 0); return;
     }
-    int fd = socket(sa.ss_family, SOCK_STREAM, 0);
-    if(fd < 0){ send_frame(s, FRAME_CLOSE, id, NULL, 0); return; }
+    int fd = socket(AF_INET, SOCK_STREAM, 0); /* server IPv4-only */
+    if(fd < 0){ log_always("OPEN stream %u socket gagal errno=%d family=%d type=%d", id, errno, sa.ss_family, SOCK_STREAM); send_frame(s, FRAME_CLOSE, id, NULL, 0); return; }
     set_nonblock(fd);
     int rc = connect(fd, (void*)&sa, sl);
     stream_t *st = new_stream(e, s, fd, id);
-    if(!st){ close(fd); send_frame(s, FRAME_CLOSE, id, NULL, 0); return; }
+    if(!st){ log_always("OPEN stream %u new_stream gagal", id); close(fd); send_frame(s, FRAME_CLOSE, id, NULL, 0); return; }
     if(rc != 0 && errno == EINPROGRESS) st->connecting = 1;
     else if(rc != 0){
         log_always("stream %u connect gagal errno=%d", id, errno);
@@ -830,12 +834,35 @@ static void drain_kcp(engine_t *e, session_t *s){
 }
 
 /* ---- UDP relay frames: assoc_id4 + addr + data ---- */
+
+/* Kirim frame UDP relay; frame besar dipecah jadi fragmen <= mtu
+ * (dulu langsung seal -> gagal/drop untuk datagram >~623B). */
+static void send_udp_frame(engine_t *e, session_t *s,
+                           const uint8_t *frame, size_t len){
+    size_t cap = (size_t)e->wire.mtu - HOP_OVERHEAD -
+                 (size_t)(e->wire.pad_max > 0 ? e->wire.pad_max : 0) -
+                 e->wire.prefix_len;
+    if(len <= cap){ send_wire(e, s, HOP_PKT_UDP, frame, len); return; }
+    size_t chunk = cap - 6;
+    size_t count = (len + chunk - 1) / chunk;
+    if(count > 16) return; /* datagram kelewat besar: drop bersih */
+    uint32_t fid = ++s->next_frag_id;
+    for(size_t i = 0; i < count; i++){
+        uint8_t pkt[HOP_MAX_DATAGRAM];
+        put32(pkt, fid); pkt[4] = (uint8_t)i; pkt[5] = (uint8_t)count;
+        size_t off = i * chunk, n = len - off > chunk ? chunk : len - off;
+        memcpy(pkt + 6, frame + off, n);
+        send_wire(e, s, HOP_PKT_UDP_FRAG, pkt, 6 + n);
+    }
+}
+static void handle_udp_frag(engine_t *e, session_t *s,
+                            const uint8_t *p, size_t len);
 static void handle_udp_frame(engine_t *e, session_t *s,
                              const uint8_t *p, size_t len){
     if(len < 4) return;
     uint32_t id = get32(p);
     if(e->cfg->is_server){
-        struct sockaddr_storage sa; socklen_t sl = 0;
+        struct sockaddr_storage sa; memset(&sa, 0, sizeof sa); socklen_t sl = 0;
         char host[256]; uint16_t port = 0;
         int used = addr_parse(p + 4, len - 4, &sa, &sl,
                               host, sizeof host, &port);
@@ -860,7 +887,7 @@ static void handle_udp_frame(engine_t *e, session_t *s,
         if(!a){
             if(count_assocs(s) >= e->cfg->max_udp_assocs_per_session)
                 return;
-            int fd = socket(sa.ss_family, SOCK_DGRAM, 0);
+            int fd = socket(AF_INET, SOCK_DGRAM, 0);
             if(fd < 0) return;
             a = new_assoc(e, s, fd, id);
             if(!a){ close(fd); return; }
@@ -881,6 +908,35 @@ static void handle_udp_frame(engine_t *e, session_t *s,
                (void*)&a->app, a->app_len);
     }
 }
+
+static void handle_udp_frag(engine_t *e, session_t *s,
+                            const uint8_t *p, size_t len){
+    if(len < 7) return;
+    uint32_t fid = get32(p); int idx = p[4], count = p[5];
+    if(count < 2 || count > 16 || idx >= count) return;
+    uint64_t now = now_ms();
+    if(s->frag_id != fid || s->frag_count != count || now - s->frag_ms > 3000){
+        s->frag_id = fid; s->frag_count = (uint8_t)count;
+        s->frag_got = 0; s->frag_mask = 0; s->frag_ms = now;
+        memset(s->frag_len, 0, sizeof s->frag_len);
+    }
+    if(s->frag_mask & (1u << idx)) return;
+    /* chunk ukuran seragam kecuali terakhir: simpan per slot */
+    size_t cap = (size_t)e->wire.mtu - HOP_OVERHEAD -
+                 (size_t)(e->wire.pad_max > 0 ? e->wire.pad_max : 0) -
+                 e->wire.prefix_len - 6;
+    if(len - 6 > cap) return;
+    size_t off = (size_t)idx * cap;
+    if(off + len - 6 > sizeof s->frag_buf) return;
+    memcpy(s->frag_buf + off, p + 6, len - 6);
+    s->frag_len[idx] = len - 6;
+    s->frag_mask |= (uint16_t)(1u << idx); s->frag_got++;
+    if(s->frag_got == count){
+        size_t total = (size_t)(count - 1) * cap + s->frag_len[count - 1];
+        s->frag_count = 0; s->frag_got = 0; s->frag_mask = 0;
+        handle_udp_frame(e, s, s->frag_buf, total);
+    }
+}
 static void on_assoc_readable(engine_t *e, assoc_t *a){
     for(int iter = 0; iter < 64 && !a->ev.dead; iter++){
         uint8_t buf[HOP_MAX_DATAGRAM];
@@ -897,7 +953,7 @@ static void on_assoc_readable(engine_t *e, assoc_t *a){
             if(alen < 0) continue;
             if(4 + (size_t)alen + (size_t)n > sizeof frame) continue;
             memcpy(frame + 4 + alen, buf, (size_t)n);
-            send_wire(e, s, HOP_PKT_UDP, frame, 4 + (size_t)alen + (size_t)n);
+            send_udp_frame(e, s, frame, 4 + (size_t)alen + (size_t)n);
         } else {
             if(n < 4 || buf[2] != 0) continue; /* FRAG unsupported */
             if(buf[3] == 4) continue; /* UDP IPv6: drop lokal */
@@ -908,7 +964,7 @@ static void on_assoc_readable(engine_t *e, assoc_t *a){
             uint8_t frame[HOP_MAX_DATAGRAM + 32];
             put32(frame, a->id);
             memcpy(frame + 4, buf + 3, (size_t)n - 3);
-            send_wire(e, s, HOP_PKT_UDP, frame, 4 + (size_t)n - 3);
+            send_udp_frame(e, s, frame, 4 + (size_t)n - 3);
         }
     }
 }
@@ -988,7 +1044,7 @@ static int on_udp_packet(engine_t *e, udpsock_t *us){
         }
         return 1;
     }
-    if(type < HOP_PKT_KCP || type > HOP_PKT_PONG){ e->drop_len++; return 1; }
+    if(type < HOP_PKT_KCP || type > HOP_PKT_UDP_FRAG){ e->drop_len++; return 1; }
     session_t *s;
     if(e->cfg->is_server){
         s = find_session(e, sid);
@@ -1037,6 +1093,9 @@ static int on_udp_packet(engine_t *e, udpsock_t *us){
         break;
     case HOP_PKT_UDP:
         handle_udp_frame(e, s, payload, plen);
+        break;
+    case HOP_PKT_UDP_FRAG:
+        handle_udp_frag(e, s, payload, plen);
         break;
     case HOP_PKT_PING:
         send_wire(e, s, HOP_PKT_PONG, payload, plen);
@@ -1511,7 +1570,7 @@ int hop_run(const hop_config *cfg){
     signal(SIGPIPE, SIG_IGN);
 
     if(cfg->is_server){
-        struct sockaddr_storage sa; socklen_t sl = 0;
+        struct sockaddr_storage sa; memset(&sa, 0, sizeof sa); socklen_t sl = 0;
         if(resolve_host(cfg->listen_host, cfg->listen_port, SOCK_DGRAM, 1,
                         &sa, &sl) != 0){
             fprintf(stderr, "listen addr gagal\n"); return 1;
@@ -1551,7 +1610,7 @@ int hop_run(const hop_config *cfg){
         e.client_sess = new_session(&e, sid);
         if(!e.client_sess) return 1;
         /* SOCKS5 listener */
-        struct sockaddr_storage sa; socklen_t sl = 0;
+        struct sockaddr_storage sa; memset(&sa, 0, sizeof sa); socklen_t sl = 0;
         if(resolve_host(cfg->listen_host, cfg->listen_port, SOCK_STREAM, 1,
                         &sa, &sl) != 0){
             fprintf(stderr, "socks addr gagal\n"); return 1;
@@ -1574,9 +1633,10 @@ int hop_run(const hop_config *cfg){
         uint8_t ts[8] = {0};
         send_wire(&e, e.client_sess, HOP_PKT_PING, ts, sizeof ts);
         if(cfg->fixed_port > 0)
-            fprintf(stderr, "[hop] client socks %s:%d -> %s fixed udp %d (tanpa hop/rebind)\n",
+            fprintf(stderr, "[hop] client socks %s:%d -> %s fixed udp %d (tanpa hop/rebind) sni=%s allow_insecure=%d\n",
                     cfg->listen_host, cfg->listen_port, cfg->server_host,
-                    e.dest_port);
+                    e.dest_port, cfg->sni[0] ? cfg->sni : "-",
+                    cfg->allow_insecure);
         else
             fprintf(stderr, "[hop] client socks %s:%d -> %s hop %d-%d (awal %d)\n",
                     cfg->listen_host, cfg->listen_port, cfg->server_host,

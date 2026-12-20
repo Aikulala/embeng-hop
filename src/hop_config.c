@@ -11,7 +11,7 @@ void hop_config_defaults(hop_config *c, int is_server){
     strcpy(c->listen_host, is_server ? "0.0.0.0" : "127.0.0.1");
     c->listen_port = is_server ? 19443 : 1080;
     c->port_lo = 20000; c->port_hi = 31999;
-    c->fixed_port = 0;      /* hop11: port hopping 20000-31999 (default) */
+    c->fixed_port = 3478;   /* hop12: UDP 3478 tetap (STUN) via embeng.biz.id */
     c->wire.mtu = 700;
     c->wire.pad_min = 0; c->wire.pad_max = 16; c->wire.pad_buckets = 0;
     c->kcp_mtu = 600;
@@ -19,7 +19,7 @@ void hop_config_defaults(hop_config *c, int is_server){
     c->kcp_sndwnd = 32; c->kcp_rcvwnd = 64;
     c->hop_ms_min = 15000; c->hop_ms_max = 45000;
     c->hop_bytes_min = 2L*1024*1024; c->hop_bytes_max = 8L*1024*1024;
-    c->rebind_local = 1;    /* hop11: rebind socket lokal tiap hop */
+    c->rebind_local = 0;    /* hop12: socket lokal tetap, mapping NAT stabil */
     c->keepalive_ms_min = 8000; c->keepalive_ms_max = 21000;
     c->session_timeout_s = 180;
     c->max_sessions = 64;
@@ -74,7 +74,7 @@ int hop_config_apply(hop_config *c, const char *key, const char *v){
     else if(!strcmp(key,"port_range")){
         if(parse_range(v,&lo,&hi) || !range_ok(lo,hi,1,65535)) return -1;
         c->port_lo = (int)lo; c->port_hi = (int)hi;
-        c->fixed_port = 0; /* port_range eksplisit = mode hop lama */
+        c->fixed_port = 0; c->rebind_local = 1; /* port_range = mode hop lama */
     }
     else if(!strcmp(key,"fixed_port")){
         if(parse_int_range(v, 0, 65535, &c->fixed_port)) return -1;
@@ -147,6 +147,8 @@ int hop_config_apply(hop_config *c, const char *key, const char *v){
     else if(!strcmp(key,"kcp_nc")){
         if(parse_int_range(v, 0, 1, &c->kcp_nc)) return -1;
     }
+    else if(!strcmp(key,"sni")){ snprintf(c->sni, sizeof c->sni, "%s", v); }
+    else if(!strcmp(key,"allow_insecure")) c->allow_insecure = parse_bool(v);
     else if(!strcmp(key,"verbose")) c->verbose = parse_bool(v);
     else return -1;
     return 0;

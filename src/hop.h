@@ -17,7 +17,8 @@ enum hop_pkt_type {
     HOP_PKT_KCP  = 1, /* payload = one KCP packet (TCP streams muxed inside) */
     HOP_PKT_UDP  = 2, /* payload = raw UDP relay frame */
     HOP_PKT_PING = 3, /* keepalive / hop probe */
-    HOP_PKT_PONG = 4
+    HOP_PKT_PONG = 4,
+    HOP_PKT_UDP_FRAG = 5 /* fragmen frame UDP besar: id4 idx1 count1 + chunk */
 };
 
 typedef struct {
