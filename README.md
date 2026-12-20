@@ -13,8 +13,9 @@ single-threaded epoll, dependency cuma dua single-file yang di-vendor.
   BLAKE2b keyed dari PSK statis 32 byte. Tidak ada magic bytes / version
   byte polos. Mode `whitened` (default, ciphertext murni) atau
   `mimic_prefix` (prefix pendek configurable, ikut terikat sebagai AD).
-- **Padding**: acak configurable (`pad = 0-64`), paket kecil di-bucketize
-  (192/256/384/512/640) biar distribusi ukuran tidak monoton.
+- **Padding**: acak configurable (`pad = 0-64`), paket kecil di-padding
+  kontinu di sekitar bucket 192/256/384/512/640 (+0..63 acak) biar
+  distribusi ukuran tidak monoton dan tidak jatuh ke 5 nilai diskret.
 - **Anti-probing**: paket gagal AEAD / terlalu pendek = silent drop total,
   nol balasan, log counter rate-limited (1x/menit).
 - **Anti-replay**: sliding window 128-bit per sesi per arah.
@@ -108,21 +109,33 @@ sendiri di-disallow dari VPN + socket tunnel di-`protect()`, jadi
 rebind port hopping bebas routing loop. Domain server di-resolve
 `getaddrinfo` `AF_UNSPEC` (socket ikut family hasil resolve), aman di
 seluler IPv6-only/NAT64. CI membangun client arm64 + JNI + libhoptun
-+ APK debug. Versi tampil di UI: 0.1.0-hop3. APK belum pernah dites
++ APK debug. Versi tampil di UI: 0.1.0-hop4. APK belum pernah dites
 di HP; CI hijau = bukti compile, bukan bukti VPN jalan.
 
 ## Batasan jujur
 
 - PSK statis: tidak ada forward secrecy; PSK bocor = semua sesi bisa
   didekripsi/dipalsukan. Rotasi PSK = ganti config dua sisi.
-- Resolve domain target di server sinkron (getaddrinfo) — DNS lambat
-  bisa menahan event loop sesaat. Domain UDP memakai hasil resolve
-  pertama; domain TCP mencoba semua alamat (fallback async).
+- Resolve domain target di server async (worker thread + eventfd,
+  `AF_INET`, timeout `dns_timeout_ms`); DNS lambat tidak memblokir
+  stream lain. Domain UDP memakai hasil pertama yang tidak
+  terblokir; domain TCP mencoba semua alamat (fallback async).
 - SOCKS CONNECT dibalas sukses optimistis sebelum target benar-benar
   terhubung; kalau target gagal, stream ditutup server.
 - Packet pacing/jitter burst belum ada; yang ada jitter keepalive +
   hop. Padding bucket hanya untuk paket < 200 byte.
-- Satu PSK = semua client setara; belum ada akun/per-user limit.
+- Satu PSK = semua client setara; belum ada akun/per-user. Batas
+  sumber daya ada: `max_sessions` (64), `max_streams_per_session`
+  (256), `max_udp_assocs_per_session` (64), cleanup sesi idle.
+  Outbound server menolak tujuan private/loopback/link-local/
+  metadata/CGNAT/multicast secara default (`allow_private_dest =
+  false`; true hanya buat test loopback) dan selalu menolak IPv6.
+- Restart server: seq s->c berbasis waktu + client mendeteksi
+  lonjakan seq lalu reset KCP/replay (Session ID tetap); bila
+  server diam total `dead_peer_ms` (default 18000), client rotasi
+  ke Session ID baru. Stream lama putus saat reset/rotasi.
+- Event loop tidur dinamis (`ikcp_check` + deadline hop/keepalive),
+  idle sampai 1000 ms, bukan polling konstan.
 
 ## Struktur
 
