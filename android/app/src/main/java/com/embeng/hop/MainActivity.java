@@ -89,7 +89,7 @@ public class MainActivity extends AppCompatActivity {
         root.addView(title);
 
         TextView ver = new TextView(this);
-        ver.setText("versi 0.1.0-hop4 • UDP VPN port-hopping");
+        ver.setText("versi 0.1.0-hop5 • UDP VPN port-hopping");
         ver.setGravity(Gravity.CENTER);
         ver.setTextColor(Color.parseColor("#AAAAAA"));
         root.addView(ver);

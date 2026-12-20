@@ -22,10 +22,12 @@ import android.os.ParcelFileDescriptor;
  *   aplikasi langsung fallback IPv4 tanpa timeout. IPv6 TIDAK
  *   diteruskan ke VPS. Bila TUN IPv6 ditolak HP, start DIBATALKAN
  *   (bukan fallback IPv4-only yang membocorkan IPv6).
- * - MTU TUN/hev 1200: datagram wire mtu 1280; paket IP 1200 -> payload
- *   UDP ~1152 + header frame/SOCKS ~17 + overhead wire (nonce 24 +
- *   header dalam + MAC 16) masih di bawah 1280, jadi raw UDP ukuran
- *   penuh tidak kepotong. TCP dipecah KCP (mtu 1100) apa pun MTU TUN.
+ * - MTU TUN/hev 1280: minimum MTU IPv6. MTU 1200 (hop4) membuat
+ *   Android menolak alamat fd00::2 saat establish ("Cannot set
+ *   address") karena interface di bawah minimum IPv6 1280.
+ *   Datagram wire mtu 1280; TCP dipecah KCP (mtu 1100) apa pun MTU
+ *   TUN, raw UDP mendekati ukuran penuh bisa kepotong di engine
+ *   (DNS/STUN jauh di bawah batas).
  *
  * Routing loop: addDisallowedApplication(packageName) membuat semua
  * socket proses app (termasuk socket UDP baru tiap rebind port
@@ -71,7 +73,7 @@ public class HopVpnService extends VpnService {
             return START_NOT_STICKY;
         }
         running = true;
-        HopLog.add("VPN aktif: TUN mtu1200 -> SOCKS5 127.0.0.1:"
+        HopLog.add("VPN aktif: TUN mtu1280 -> SOCKS5 127.0.0.1:"
                 + socksPort + ", DNS 8.8.8.8/1.1.1.1, IPv6 ditolak lokal");
         return START_STICKY;
     }
@@ -87,19 +89,19 @@ public class HopVpnService extends VpnService {
         try {
             Builder builder = new Builder()
                     .setSession("Embeng Hop")
-                    .addAddress("10.0.0.2", 30)
+                    .addAddress("10.0.0.2", 32)
                     .addRoute("0.0.0.0", 0)
                     .addAddress("fd00::2", 128)
                     .addRoute("::", 0)
                     .addDnsServer("8.8.8.8")
                     .addDnsServer("1.1.1.1")
-                    .setMtu(1200);
+                    .setMtu(1280);
             try {
                 builder.addDisallowedApplication(getPackageName());
             } catch (PackageManager.NameNotFoundException ignored) {}
             return builder.establish();
         } catch (Exception e) {
-            HopLog.add("buildTun gagal: " + e.getMessage());
+            HopLog.add("buildTun gagal: " + e.getClass().getSimpleName() + ": " + e.getMessage());
             return null;
         }
     }

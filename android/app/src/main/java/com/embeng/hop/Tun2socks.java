@@ -45,7 +45,7 @@ public class Tun2socks {
             // dari TUN tidak cocok dan dibuang sebelum jadi SOCKS5.
             try (FileWriter w = new FileWriter(config)) {
                 w.write("tunnel:\n");
-                w.write("  mtu: 1200\n");
+                w.write("  mtu: 1280\n");
                 w.write("  ipv4: 10.0.0.2\n");
                 w.write("  ipv6: 'fd00::2'\n");
                 w.write("socks5:\n");
