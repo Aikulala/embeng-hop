@@ -28,7 +28,7 @@ if [ ! -f /etc/embeng-hop/server.conf ]; then
     ( umask 077; cat > /etc/embeng-hop/server.conf.tmp <<EOF
 psk = $PSK
 listen = 0.0.0.0:19443
-fixed_port = 443
+port_range = 20000-31999
 mtu = 700
 kcp_mtu = 600
 pad = 0-16
