@@ -100,7 +100,7 @@ VPS murni **IPv4-only** (tanpa rule nftables IPv6, tanpa outbound
 IPv6 server): TUN 10.0.0.2/32 route 0.0.0.0/0, DNS lewat TUN hanya
 8.8.8.8 + 1.1.1.1 (bukan DNS64 operator), MTU TUN/hev **1280** (minimum IPv6; 1200 membuat Android menolak alamat fd00::2)
 (datagram wire 700; TCP dipecah KCP mtu 600, raw UDP
-mendekati ukuran penuh bisa kepotong di engine). IPv6 ditangkap
+besar difragmentasi di engine). IPv6 ditangkap
 ::/0 ke TUN dummy fd00::2/128 supaya tidak bocor, lalu engine client
 menolak SOCKS5 tujuan IPv6 seketika (TCP host-unreachable, UDP drop
 lokal) agar aplikasi langsung fallback IPv4; IPv6 tidak diteruskan
@@ -109,7 +109,7 @@ sendiri di-disallow dari VPN + socket tunnel di-`protect()`, jadi
 socket tunnel bebas routing loop. Domain server di-resolve
 `getaddrinfo` `AF_UNSPEC` (socket ikut family hasil resolve), aman di
 seluler IPv6-only/NAT64. CI membangun client arm64 + JNI + libhoptun
-+ APK debug. Versi tampil di UI: 0.1.0-hop11. APK belum pernah dites
++ APK debug. Versi tampil di UI: 0.1.0-hop12. APK belum pernah dites
 di HP; CI hijau = bukti compile, bukan bukti VPN jalan.
 Panel log membedakan `SESSION_NEW` (sid dibuat lokal) dari
 `SESSION_OK ... balasan_valid_pertama` (paket AEAD valid pertama
@@ -118,6 +118,14 @@ dari server benar-benar diterima), plus baris `UDP_STATS` tiap
 drop_aead drop_sid drop_replay port_lokal port_tujuan`.
 `udp_rx=0` = balasan hilang di jalur/socket; `udp_rx>0` dengan
 `drop_*` naik = paket sampai tapi dibuang client.
+Hop12: UI punya 3 pilihan mode — 1 Hopping 20000-31999,
+2 STUN UDP 3478 tetap (default terpilih), 3 UDP 443 tetap dengan
+field domain SNI dan allow insecure otomatis tercentang. SNI +
+allow_insecure disimpan ke config client (`sni`, `allow_insecure`)
+dan dicetak di log engine; wire tetap whitened UDP (bukan TLS),
+jadi SNI di sini label/identitas mode, bukan handshake TLS.
+Server/nft redirect ketiganya (20000-31999, 3478, 443) ke 19443;
+panel firewall wajib membuka ketiganya.
 Hop11: port hopping kembali jadi default — client kirim ke
 `embeng.biz.id` (domain, bukan IP VPS) port acak 20000-31999 dengan
 rebind socket lokal tiap hop; server tetap listen internal 19443,
