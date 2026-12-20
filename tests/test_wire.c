@@ -101,6 +101,39 @@ int main(void){
     CHECK(hop_replay_check(&r2, 1000) == 0, "replay: geser 64 duplikat drop");
     CHECK(hop_replay_check(&r2, 1001) == 1, "replay: geser 64 tetangga ok");
 
+    /* PSK salah: silent drop di level wire */
+    {
+        uint8_t psk2[32]; memset(psk2, 0x99, sizeof psk2);
+        hop_wire_cfg w2; memset(&w2, 0, sizeof w2);
+        w2.mtu = 1280; hop_wire_init(&w2, psk2);
+        n = hop_seal(&w, 1, 5, 1, HOP_PKT_PING, NULL, 0, pkt, sizeof pkt);
+        CHECK(n > 0 && hop_open(&w2, 0, pkt, (size_t)n, &sid, &seq, &type,
+                                &pl, &plen, plain, sizeof plain) != 0,
+              "psk salah ditolak");
+    }
+    /* whitened: byte awal terdistribusi, ukuran paket kecil kontinu
+     * (bukan cuma 5 bucket diskret) */
+    {
+        int sizes[2048] = {0}; int distinct = 0; int first_byte[256] = {0};
+        for(int i = 0; i < 300; i++){
+            n = hop_seal(&w, 1, 5, (uint64_t)i + 1, HOP_PKT_PING,
+                         NULL, 0, pkt, sizeof pkt);
+            if(n <= 0 || n > 1280){ CHECK(0, "seal kecil gagal"); break; }
+            if(!sizes[n]){ sizes[n] = 1; distinct++; }
+            first_byte[pkt[0]] = 1;
+        }
+        int fb = 0; for(int i = 0; i < 256; i++) fb += first_byte[i];
+        CHECK(distinct > 20, "ukuran paket kecil kontinu, bukan 5 bucket");
+        CHECK(fb > 100, "byte awal whitened terdistribusi acak");
+    }
+    /* CSPRNG API fail-closed shape */
+    {
+        uint64_t v = 0; uint32_t r = 0;
+        CHECK(hop_random_u64(&v) == 0 && v != 0, "random u64 ok");
+        CHECK(hop_random_range(10, 20, &r) == 0 && r >= 10 && r <= 20,
+              "random range ok");
+        CHECK(hop_random_u64(NULL) != 0, "random null ditolak");
+    }
     if(failures){ fprintf(stderr, "%d FAIL\n", failures); return 1; }
     fprintf(stderr, "test_wire: semua ok\n");
     return 0;

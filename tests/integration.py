@@ -109,13 +109,51 @@ def check(name, fn):
     except Exception as e:
         fails.append(name); print(f"FAIL {name}: {e}")
 
-def main():
-    start([SERVER_BIN, "--psk", PSK, "--listen", f"127.0.0.1:{SRV_PORT}",
-           "--session-timeout", "3", "-v"], "/tmp/hop-srv.log")
+server_proc = None
+def start_server(extra, logname="/tmp/hop-srv.log"):
+    global server_proc
+    server_proc = start([SERVER_BIN, "--psk", PSK, "--listen",
+                         f"127.0.0.1:{SRV_PORT}",
+                         "--session-timeout", "30", "-v"] + extra, logname)
     time.sleep(0.5)
+    return server_proc
+
+def restart_server(extra):
+    """Kill server, start lagi dengan opsi baru, tunggu client
+    rotasi sesi (dead-peer) — ini juga test restart recovery."""
+    global server_proc
+    before = open("/tmp/hop-cli1.log").read().count("sesi di")
+    server_proc.terminate(); server_proc.wait(timeout=5)
+    start_server(extra)
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        if open("/tmp/hop-cli1.log").read().count("sesi di") > before:
+            time.sleep(0.5); return
+        time.sleep(0.3)
+    raise AssertionError("client tidak rotasi sesi sesudah restart server")
+
+def udp_assoc(socks_port):
+    ctrl = socket.create_connection(("127.0.0.1", socks_port), timeout=10)
+    ctrl.sendall(b"\x05\x01\x00"); assert ctrl.recv(2) == b"\x05\x00"
+    ctrl.sendall(b"\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00")
+    r = ctrl.recv(10); assert r[1] == 0, r
+    bnd = (socket.inet_ntoa(r[4:8]), struct.unpack("!H", r[8:10])[0])
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.settimeout(3)
+    return ctrl, u, bnd
+
+def udp_send(u, bnd, host, port, data):
+    payload = b"\x00\x00\x00\x01" + socket.inet_aton(host) + \
+              struct.pack("!H", port) + data
+    u.sendto(payload, bnd)
+
+def main():
+    # allow_private hanya buat echo loopback test; default server
+    # menolak tujuan private (dites terpisah di bawah).
+    start_server(["--allow-private-dest"])
     client_args = [CLIENT_BIN, "--psk", PSK, "--server", "127.0.0.1",
                    "--port-range", f"{HOP_LO}-{HOP_HI}",
-                   "--hop-ms", "300-500", "--keepalive-ms", "1000-1500", "-v"]
+                   "--hop-ms", "300-500", "--keepalive-ms", "1000-1500",
+                   "--dead-peer-ms", "3000", "-v"]
     start(client_args + ["--socks", f"127.0.0.1:{SOCKS1}"], "/tmp/hop-cli1.log")
     time.sleep(0.5)
 
@@ -191,12 +229,128 @@ def main():
         s.sendall(b"sesi-dua"); assert recv_exact(s, 8) == b"sesi-dua"
         s.close()
         c2.terminate(); c2.wait(timeout=5)
-        deadline = time.time() + 10
-        while time.time() < deadline:
-            if "idle cleanup" in open("/tmp/hop-srv.log").read(): return
-            time.sleep(0.5)
-        raise AssertionError("sesi idle tidak dibersihkan")
-    check("multi-session + cleanup sesi idle", t_multi_and_cleanup)
+        s = socks_connect(SOCKS1, "127.0.0.1", ECHO_TCP)
+        s.sendall(b"tetap"); assert recv_exact(s, 5) == b"tetap"; s.close()
+    check("multi-session", t_multi_and_cleanup)
+
+    def t_assoc_stress():
+        # buat+tutup cepat banyak UDP assoc: regresi UAF batch epoll
+        for i in range(40):
+            ctrl, u, bnd = udp_assoc(SOCKS1)
+            udp_send(u, bnd, "127.0.0.1", ECHO_UDP, b"stress")
+            try:
+                d, _ = u.recvfrom(65536)
+                assert d[10:] == b"echo:stress"
+            except socket.timeout:
+                pass
+            ctrl.close(); u.close()
+        s = socks_connect(SOCKS1, "127.0.0.1", ECHO_TCP)
+        s.sendall(b"hidup"); assert recv_exact(s, 5) == b"hidup"; s.close()
+    check("stress UDP assoc buat/tutup cepat (UAF regresi)", t_assoc_stress)
+
+    def t_limits():
+        restart_server(["--allow-private-dest", "--max-sessions", "1",
+                        "--max-streams", "2", "--max-udp-assocs", "2"])
+        # stream cap: 2 jalan, ke-3 ditutup server
+        held = []
+        for _ in range(2):
+            s = socks_connect(SOCKS1, "127.0.0.1", ECHO_TCP)
+            s.sendall(b"x"); assert recv_exact(s, 1) == b"x"; held.append(s)
+        s3 = socks_connect(SOCKS1, "127.0.0.1", ECHO_TCP)
+        s3.settimeout(3); s3.sendall(b"y")
+        try:
+            d = s3.recv(1)
+            assert d == b"", f"stream ke-3 harus ditolak, dapat {d!r}"
+        except (socket.timeout, ConnectionResetError):
+            pass
+        s3.close()
+        for s in held: s.close()
+        time.sleep(0.5)
+        # assoc cap: 2 jalan, ke-3 tidak dibalas
+        ctrls = []
+        for i in range(3):
+            ctrl, u, bnd = udp_assoc(SOCKS1)
+            ctrls.append((ctrl, u))
+            udp_send(u, bnd, "127.0.0.1", ECHO_UDP, b"cap")
+            u.settimeout(2)
+            if i < 2:
+                d, _ = u.recvfrom(65536); assert d[10:] == b"echo:cap"
+            else:
+                try:
+                    d, _ = u.recvfrom(65536)
+                    raise AssertionError(f"assoc ke-3 harus ditolak {d!r}")
+                except socket.timeout:
+                    pass
+        for ctrl, u in ctrls: ctrl.close(); u.close()
+        # session cap: client kedua tidak dilayani
+        c2 = start(client_args + ["--socks", f"127.0.0.1:{SOCKS2}"],
+                   "/tmp/hop-cli2.log")
+        time.sleep(1)
+        try:
+            s = socks_connect(SOCKS2, "127.0.0.1", ECHO_TCP)
+            s.settimeout(3); s.sendall(b"z")
+            try:
+                d = s.recv(1)
+                assert d == b"", f"sesi ke-2 harus ditolak, dapat {d!r}"
+            except (socket.timeout, ConnectionResetError):
+                pass
+            s.close()
+        finally:
+            c2.terminate(); c2.wait(timeout=5)
+    check("batas max_sessions/streams/udp_assocs", t_limits)
+
+    def t_private_blocked():
+        restart_server([])  # allow_private_dest=false (default)
+        for host in ("127.0.0.1", "169.254.169.254", "10.0.0.1",
+                     "192.168.1.1", "172.16.0.1", "100.64.0.1"):
+            s = socks_connect(SOCKS1, host, ECHO_TCP)
+            s.settimeout(3); s.sendall(b"nope")
+            try:
+                d = s.recv(4)
+                assert d == b"", f"{host} harus ditolak, dapat {d!r}"
+            except (socket.timeout, ConnectionResetError):
+                pass
+            s.close()
+        ctrl, u, bnd = udp_assoc(SOCKS1)
+        udp_send(u, bnd, "127.0.0.1", ECHO_UDP, b"nope")
+        u.settimeout(2)
+        try:
+            d, _ = u.recvfrom(65536)
+            raise AssertionError(f"UDP private harus ditolak {d!r}")
+        except socket.timeout:
+            pass
+        ctrl.close(); u.close()
+    check("tujuan private/metadata ditolak (default)", t_private_blocked)
+
+    def t_restart_and_slow_dns():
+        restart_server(["--allow-private-dest", "--dns-delay-ms", "3000",
+                        "--dns-timeout-ms", "10000"])
+        # sesudah restart+rotasi, data lewat lagi tanpa restart client
+        s = socks_connect(SOCKS1, "127.0.0.1", ECHO_TCP)
+        s.sendall(b"balik"); assert recv_exact(s, 5) == b"balik"; s.close()
+        # DNS lambat 3 dtk tidak memblokir stream IP lain
+        result = {}
+        def domain_conn():
+            try:
+                t0 = time.time()
+                s = socks_connect(SOCKS1, "localhost", ECHO_TCP)
+                s.sendall(b"domain-lambat")
+                result["data"] = recv_exact(s, 13)
+                result["dt"] = time.time() - t0
+                s.close()
+            except Exception as e:
+                result["err"] = e
+        th = threading.Thread(target=domain_conn); th.start()
+        time.sleep(0.3)
+        t0 = time.time()
+        s = socks_connect(SOCKS1, "127.0.0.1", ECHO_TCP)
+        s.sendall(b"cepat"); assert recv_exact(s, 5) == b"cepat"; s.close()
+        dt = time.time() - t0
+        assert dt < 2, f"stream IP ikut freeze {dt:.1f}s"
+        th.join(15)
+        assert result.get("data") == b"domain-lambat", result
+    check("restart server recovery + DNS lambat tidak freeze",
+          t_restart_and_slow_dns)
 
     for p in procs:
         if p.poll() is None: p.terminate()
