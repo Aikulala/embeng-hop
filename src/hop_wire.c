@@ -1,22 +1,50 @@
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
 #include "hop.h"
 #include "monocypher.h"
 #include <string.h>
-#include <sys/random.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sys/syscall.h>
+#endif
 
 static void put64(uint8_t *p, uint64_t v){ for(int i=7;i>=0;i--){p[i]=(uint8_t)v; v>>=8;} }
 static uint64_t get64(const uint8_t *p){ uint64_t v=0; for(int i=0;i<8;i++) v=(v<<8)|p[i]; return v; }
 static void put16(uint8_t *p, uint16_t v){ p[0]=(uint8_t)(v>>8); p[1]=(uint8_t)v; }
 static uint16_t get16(const uint8_t *p){ return (uint16_t)((p[0]<<8)|p[1]); }
 
+/* getrandom(2) lewat syscall langsung: wrapper libc-nya di bionic baru
+ * ada sejak Android API 28 (header sys/random.h pun begitu), sedangkan
+ * minSdk kita 26 — memanggil getrandom() bikin compile android26 gagal
+ * implicit-function-declaration. Syscall-nya sendiri ada sejak kernel
+ * 3.17, jauh sebelum API 26. Fallback /dev/urandom kalau syscall tidak
+ * tersedia (ENOSYS di kernel sangat tua / seccomp). */
 int hop_random(void *buf, size_t len){
     uint8_t *p = buf;
+#if defined(SYS_getrandom)
     while(len){
-        ssize_t n = getrandom(p, len, 0);
-        if(n < 0){ if(errno == EINTR) continue; return -1; }
+        ssize_t n = (ssize_t)syscall(SYS_getrandom, p, len, 0u);
+        if(n < 0){
+            if(errno == EINTR) continue;
+            if(errno == ENOSYS) break;   /* lanjut ke /dev/urandom */
+            return -1;
+        }
+        if(n == 0) break;
         p += n; len -= (size_t)n;
     }
+    if(!len) return 0;
+#endif
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if(fd < 0) return -1;
+    while(len){
+        ssize_t n = read(fd, p, len);
+        if(n < 0){ if(errno == EINTR) continue; close(fd); return -1; }
+        if(n == 0){ close(fd); return -1; }
+        p += n; len -= (size_t)n;
+    }
+    close(fd);
     return 0;
 }
 uint64_t hop_random_u64(void){ uint64_t v=0; hop_random(&v,sizeof v); return v; }
