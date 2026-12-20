@@ -182,6 +182,22 @@ def main():
         s.close()
     check("SOCKS CONNECT domain", t_domain)
 
+    def t_half_close():
+        # curl/hev bisa shutdown(WR) sesudah request: balasan wajib
+        # tetap sampai, bukan EOF 0 byte.
+        s = socks_connect(SOCKS1, "127.0.0.1", ECHO_TCP)
+        s.settimeout(5)
+        s.sendall(b"half-close-ok")
+        s.shutdown(socket.SHUT_WR)
+        got = b""
+        while True:
+            d = s.recv(4096)
+            if not d: break
+            got += d
+        assert got == b"half-close-ok", f"half-close dapat {got!r}"
+        s.close()
+    check("SOCKS half-close shutdown(WR) balasan tetap sampai", t_half_close)
+
     def t_ipv6_reject():
         s = socket.create_connection(("127.0.0.1", SOCKS1), timeout=5)
         s.sendall(b"\x05\x01\x00"); assert s.recv(2) == b"\x05\x00"
