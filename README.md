@@ -84,17 +84,32 @@ Lalu arahkan aplikasi ke SOCKS5 127.0.0.1:1080 (TCP + UDP ASSOCIATE).
 
 ## APK (VPN)
 
-`android/` = proyek Gradle (Java, tanpa AndroidX), UI isi server+PSK.
-START menjalankan engine C in-process via JNI (`libhopjni.so`, SOCKS5
-lokal) lalu `HopVpnService`: TUN 10.0.0.2/32 + fd00::2/128, route
-0.0.0.0/0 + ::/0, DNS 1.1.1.1, MTU 1500, aplikasi sendiri di-disallow
-dan socket UDP tunnel di-`protect()`. Paket TUN ditarik
-hev-socks5-tunnel 2.11.0 (`libhoptun.so`, bridge JNI di
-`android/tun2socks/jni/`, hev di-clone CI dari tag 2.11.0 — bukan
-di-vendor ke repo) ke SOCKS5 lokal engine. CI membangun client arm64
-+ JNI + libhoptun + APK debug. Versi tampil di UI: 0.1.0-hop2.
-APK belum pernah dites di HP; CI hijau = bukti compile, bukan bukti
-VPN jalan.
+`android/` = proyek Gradle (Java, tanpa AndroidX), UI isi server
+(IP/domain) + PSK, switch **VPN Mode (TUN)** vs **SOCKS5 Only**,
+tombol Connect/Disconnect sinkron status service, panel log ringkas
+(tanpa PSK). Start: validasi -> engine C in-process via JNI
+(`libhopjni.so`, SOCKS5 lokal) -> health check TCP port SOCKS ->
+`HopVpnService` establish TUN -> hev-socks5-tunnel 2.11.0
+(`libhoptun.so`, bridge JNI di `android/tun2socks/jni/`, hev di-clone
+CI dari tag 2.11.0 — bukan di-vendor ke repo, `useLegacyPackaging`,
+tidak ada eksekusi dari filesDir). Foreground service tipe
+`specialUse` + `POST_NOTIFICATIONS` runtime (Android 13-16).
+
+VPS murni **IPv4-only** (tanpa rule nftables IPv6, tanpa outbound
+IPv6 server): TUN 10.0.0.2/30 route 0.0.0.0/0, DNS lewat TUN hanya
+8.8.8.8 + 1.1.1.1 (bukan DNS64 operator), MTU TUN/hev **1200**
+(datagram wire 1280; payload UDP penuh + header frame/SOCKS +
+overhead wire masih muat, TCP dipecah KCP mtu 1100). IPv6 ditangkap
+::/0 ke TUN dummy fd00::2/128 supaya tidak bocor, lalu engine client
+menolak SOCKS5 tujuan IPv6 seketika (TCP host-unreachable, UDP drop
+lokal) agar aplikasi langsung fallback IPv4; IPv6 tidak diteruskan
+ke VPS, dan TUN IPv6 gagal = start batal (bukan bocor). Aplikasi
+sendiri di-disallow dari VPN + socket tunnel di-`protect()`, jadi
+rebind port hopping bebas routing loop. Domain server di-resolve
+`getaddrinfo` `AF_UNSPEC` (socket ikut family hasil resolve), aman di
+seluler IPv6-only/NAT64. CI membangun client arm64 + JNI + libhoptun
++ APK debug. Versi tampil di UI: 0.1.0-hop3. APK belum pernah dites
+di HP; CI hijau = bukti compile, bukan bukti VPN jalan.
 
 ## Batasan jujur
 
