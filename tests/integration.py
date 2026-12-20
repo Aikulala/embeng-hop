@@ -368,6 +368,32 @@ def main():
     check("restart server recovery + DNS lambat tidak freeze",
           t_restart_and_slow_dns)
 
+    def t_fixed_port_no_hop():
+        # hop10: fixed_port (default 443; di test diarahkan ke port
+        # server lokal) = tanpa hop, tanpa rebind, port tujuan tetap
+        # walau hop_ms sangat kecil dan transfer jalan.
+        c3 = start([CLIENT_BIN, "--psk", PSK, "--server", "127.0.0.1",
+                    "--fixed-port", str(SRV_PORT),
+                    "--hop-ms", "100-200", "--keepalive-ms", "1000-1500",
+                    "--socks", "127.0.0.1:11082", "-v"],
+                   "/tmp/hop-cli3.log")
+        time.sleep(0.5)
+        s = socks_connect(11082, "127.0.0.1", ECHO_TCP)
+        data = os.urandom(128 * 1024)
+        s.sendall(data)
+        assert recv_exact(s, len(data)) == data, "fixed transfer beda"
+        s.close(); time.sleep(1.2)  # > beberapa interval hop lama
+        log = open("/tmp/hop-cli3.log", errors="ignore").read()
+        assert f"fixed udp {SRV_PORT}" in log, log[-500:]
+        assert "hop ->" not in log, "fixed_port masih hopping"
+        ports = set()
+        for line in log.splitlines():
+            if "port_tujuan=" in line:
+                ports.add(line.rsplit("port_tujuan=", 1)[1].split()[0])
+        assert ports <= {str(SRV_PORT)}, f"port tujuan berubah {ports}"
+        c3.terminate(); c3.wait(timeout=5)
+    check("fixed_port tanpa hop/rebind, transfer ok", t_fixed_port_no_hop)
+
     for p in procs:
         if p.poll() is None: p.terminate()
     for p in procs:
