@@ -1,0 +1,70 @@
+name: build
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Redirect rentang hop ke port internal (buat integration test)
+        run: |
+          sudo iptables -t nat -A PREROUTING -i lo -p udp \
+            --dport 20000:20019 -j REDIRECT --to-ports 19443
+      - name: Build + unit + integration test
+        run: make test
+      - name: Sanitizer test (ASan + UBSan)
+        run: make sanitize
+      - name: Build release server
+        run: |
+          make clean
+          make embeng-hop-server embeng-hop-client
+          file embeng-hop-server
+          sha256sum embeng-hop-server embeng-hop-client
+      - uses: actions/upload-artifact@v4
+        with:
+          name: embeng-hop-linux-x86_64
+          path: |
+            embeng-hop-server
+            embeng-hop-client
+
+  android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - name: Install NDK + platform
+        run: sdkmanager "ndk;26.1.10909125" "platforms;android-34" "build-tools;34.0.0"
+      - name: Build client arm64 + JNI lib
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/26.1.10909125"
+          make android-client
+          CLANG="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          $CLANG -std=c11 -Wall -Wextra -Wno-unused-parameter -O2 \
+            -fPIC -shared -Isrc -Ithird_party/monocypher -Ithird_party/ikcp \
+            -o android/app/src/main/jniLibs/arm64-v8a/libhopjni.so \
+            android/jni/hop_jni.c src/hop_wire.c src/hop_config.c \
+            src/hop_engine.c third_party/monocypher/monocypher.c \
+            third_party/ikcp/ikcp.c
+          cp embeng-hop-client-android-arm64 \
+             android/app/src/main/jniLibs/arm64-v8a/libembenghop.so
+          file embeng-hop-client-android-arm64
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: "8.7"
+      - name: Build APK debug
+        working-directory: android
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: embeng-hop-android
+          path: |
+            android/app/build/outputs/apk/debug/app-debug.apk
+            embeng-hop-client-android-arm64
