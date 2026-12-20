@@ -89,7 +89,7 @@ public class MainActivity extends AppCompatActivity {
         root.addView(title);
 
         TextView ver = new TextView(this);
-        ver.setText("versi 0.1.0-hop10 • UDP VPN port 443 tetap");
+        ver.setText("versi 0.1.0-hop11 • UDP VPN port hopping");
         ver.setGravity(Gravity.CENTER);
         ver.setTextColor(Color.parseColor("#AAAAAA"));
         root.addView(ver);
@@ -103,8 +103,11 @@ public class MainActivity extends AppCompatActivity {
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(18 * dp, 18 * dp, 18 * dp, 18 * dp);
-        serverInput = field(form, "Server (IP/domain VPS)",
-                pref.getString("server", ""));
+        String savedServer = pref.getString("server", "embeng.biz.id");
+        if (savedServer.isEmpty()
+                || savedServer.equals("43.156.140.197"))
+            savedServer = "embeng.biz.id";
+        serverInput = field(form, "Server (domain VPS)", savedServer);
         pskInput = field(form, "PSK (64 hex)", pref.getString("psk", ""));
         socksInput = field(form, "Port SOCKS5 lokal",
                 pref.getString("socks", "1080"));
@@ -192,7 +195,7 @@ public class MainActivity extends AppCompatActivity {
         vpnSwitch.setEnabled(!run && !starting);
         if (!starting) {
             status.setText(HopVpnService.running
-                    ? "VPN jalan: TUN -> SOCKS5 lokal -> server (UDP 443 tetap)"
+                    ? "VPN jalan: TUN -> SOCKS5 lokal -> server (hop 20000-31999)"
                     : HopSocksService.running
                     ? "SOCKS5-only jalan di 127.0.0.1:"
                         + socksInput.getText().toString().trim()
@@ -280,8 +283,8 @@ public class MainActivity extends AppCompatActivity {
                     w.write("server = " + server + "\n");
                     w.write("psk = " + psk + "\n");
                     w.write("socks = 127.0.0.1:" + socksPort + "\n");
-                    w.write("fixed_port = 443\n");
-                    w.write("rebind_local_port = false\n");
+                    w.write("port_range = 20000-31999\n");
+                    w.write("rebind_local_port = true\n");
                     w.write("mtu = 700\n");
                     w.write("kcp_mtu = 600\n");
                     w.write("pad = 0-16\n");
