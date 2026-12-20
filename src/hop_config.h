@@ -8,7 +8,7 @@ struct hop_config {
     int  listen_port;       /* server: UDP port (19443); client: socks port */
     char server_host[256];  /* client only */
     int  port_lo, port_hi;  /* client hop range; server: informational */
-    int  fixed_port;        /* >0: port tujuan tetap, tanpa hop/rebind (default 443) */
+    int  fixed_port;        /* >0: port tujuan tetap tanpa hop; 0 = hopping (default) */
     uint8_t psk[HOP_PSK_LEN];
     int  have_psk;
     hop_wire_cfg wire;

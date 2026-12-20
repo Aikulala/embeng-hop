@@ -16,7 +16,7 @@ static void usage(const char *argv0){
 "  --listen host:port     server: UDP bind (default 0.0.0.0:19443)\n"
 "  --socks host:port      client: SOCKS5 bind (default 127.0.0.1:1080)\n"
 "  --server host          client: host/IP server\n"
-"  --fixed-port N         port UDP tujuan tetap, tanpa hop/rebind (default 443; 0=hop)\n"
+"  --fixed-port N         port UDP tujuan tetap, tanpa hop/rebind (default 0=hop 20000-31999)\n"
 "  --port-range lo-hi     rentang hop eksplisit (mematikan fixed_port)\n"
 "  --mtu N                MTU datagram (default 700)\n"
 "  --pad lo-hi            padding acak (default 0-16)\n"

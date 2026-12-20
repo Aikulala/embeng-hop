@@ -106,6 +106,7 @@ struct engine {
     unsigned long replay_drop; uint64_t replay_log_ms;
     /* statistik UDP tunnel (diagnostik panel APK, tanpa PSK) */
     unsigned long long udp_tx, udp_tx_err, udp_rx;
+    int last_tx_errno; char last_tx_err_reason[24]; uint64_t tx_err_log_ms;
     unsigned long long drop_len, drop_aead, drop_sid;
     uint64_t next_stats_ms;
     uint64_t last_rx_ms;    /* client: paket AEAD valid terakhir */
@@ -163,10 +164,13 @@ static int sock_port(int fd){
 /* Satu baris penentu: udp_rx=0 = balasan hilang di jalur/socket,
  * udp_rx>0 + drop_* naik = paket sampai tapi dibuang client. */
 static void log_udp_stats(engine_t *e){
-    log_always("UDP_STATS udp_tx=%llu udp_tx_err=%llu udp_rx=%llu "
+    log_always("UDP_STATS udp_tx=%llu udp_tx_err=%llu tx_errno=%d "
+               "tx_err_reason=%s udp_rx=%llu "
                "drop_len=%llu drop_aead=%llu drop_sid=%llu "
                "drop_replay=%lu port_lokal=%d port_tujuan=%d",
-               e->udp_tx, e->udp_tx_err, e->udp_rx,
+               e->udp_tx, e->udp_tx_err, e->last_tx_errno,
+               e->last_tx_err_reason[0] ? e->last_tx_err_reason : "-",
+               e->udp_rx,
                e->drop_len, e->drop_aead, e->drop_sid, e->replay_drop,
                e->cur_sock ? sock_port(e->cur_sock->fd) : 0,
                e->cfg->is_server ? e->cfg->listen_port : e->dest_port);
@@ -350,25 +354,52 @@ static ssize_t udp_recv(int fd, uint8_t *buf, size_t len,
 }
 
 /* ---- wire send ---- */
+/* udp_tx_err wajib kelihatan penyebabnya: errno sendto ditangkap
+ * persis sesudah gagal (bukan errno basi), disimpan buat UDP_STATS,
+ * dan dicetak rate-limited 1 dtk supaya panel APK tidak banjir. */
+static void note_tx_err(engine_t *e, const char *reason, int err,
+                        int type, size_t len){
+    e->udp_tx_err++;
+    int changed = err != e->last_tx_errno ||
+                  strcmp(reason, e->last_tx_err_reason) != 0;
+    e->last_tx_errno = err;
+    snprintf(e->last_tx_err_reason, sizeof e->last_tx_err_reason,
+             "%s", reason);
+    uint64_t now = now_ms();
+    if(changed || now - e->tx_err_log_ms >= 1000){
+        e->tx_err_log_ms = now;
+        log_always("UDP_TX_ERR reason=%s errno=%d (%s) type=%d len=%zu "
+                   "udp_tx_err=%llu port_lokal=%d port_tujuan=%d",
+                   reason, err, err ? strerror(err) : "-",
+                   type, len, e->udp_tx_err,
+                   e->cur_sock ? sock_port(e->cur_sock->fd) : 0,
+                   e->cfg->is_server ? e->cfg->listen_port : e->dest_port);
+    }
+}
 static void send_wire(engine_t *e, session_t *s, uint8_t type,
                       const uint8_t *payload, size_t len){
     uint8_t pkt[HOP_MAX_DATAGRAM];
+    errno = 0;
     int n = hop_seal(&e->wire, !e->cfg->is_server, s->sid, ++s->seq_out,
                      type, payload, len, pkt, sizeof pkt);
-    if(n < 0){ e->udp_tx_err++; logf_(e, "seal failed len=%zu", len); return; }
+    if(n < 0){ note_tx_err(e, "seal", errno, type, len); return; }
     const struct sockaddr *dst; socklen_t dl;
     if(e->cfg->is_server){
-        if(!s->have_peer){ e->udp_tx_err++; return; }
+        if(!s->have_peer){ note_tx_err(e, "no_peer", 0, type, len); return; }
         dst = (void*)&s->peer; dl = s->peer_len;
     } else {
         dst = (void*)&e->server_addr; dl = e->server_len;
     }
+    if(!e->cur_sock){ note_tx_err(e, "no_socket", 0, type, len); return; }
     ssize_t sent = sendto(e->cur_sock->fd, pkt, (size_t)n, 0, dst, dl);
-    if(sent > 0){
+    if(sent == n){
         e->udp_tx++;
         e->last_tx_ms = now_ms();
         e->bytes_since_hop += sent;
-    } else e->udp_tx_err++;
+    } else {
+        int err = sent < 0 ? errno : EIO;
+        note_tx_err(e, "sendto", err, type, (size_t)n);
+    }
 }
 static int kcp_output(const char *buf, int len, ikcpcb *kcp, void *user){
     (void)kcp;
