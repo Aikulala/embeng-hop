@@ -1,7 +1,9 @@
 package com.embeng.hop;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.net.VpnService;
 import android.graphics.Color;
 import android.os.Bundle;
 import android.view.ViewGroup;
@@ -15,16 +17,18 @@ import android.widget.Toast;
 import java.io.File;
 import java.io.FileWriter;
 
-/** UI sederhana: isi server + PSK, Start menjalankan client native
- *  in-process (SOCKS5 lokal). Mode VPN/TUN belum di-wire (butuh
- *  hev-socks5-tunnel) — lihat HopVpnService. */
+/** UI sederhana: isi server + PSK, START menjalankan engine native
+ *  (SOCKS5 lokal) lalu HopVpnService (TUN -> hev -> SOCKS5), jadi
+ *  seluruh trafik HP masuk tunnel. Izin VPN diminta sistem sekali. */
 public class MainActivity extends Activity {
     private EditText serverInput, pskInput, socksInput;
     private TextView status;
+    private SharedPreferences pref;
+    private static final int REQ_VPN = 1;
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
-        SharedPreferences pref = getSharedPreferences("hop", MODE_PRIVATE);
+        pref = getSharedPreferences("hop", MODE_PRIVATE);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -38,7 +42,7 @@ public class MainActivity extends Activity {
         root.addView(title);
 
         TextView ver = new TextView(this);
-        ver.setText("versi 0.1.0-hop1 • tunnel UDP port-hopping");
+        ver.setText("versi 0.1.0-hop2 • tunnel UDP port-hopping");
         ver.setTextColor(Color.parseColor("#AAAAAA"));
         root.addView(ver);
 
@@ -50,12 +54,15 @@ public class MainActivity extends Activity {
 
         Button start = new Button(this);
         start.setText("START");
-        start.setOnClickListener(v -> startClient(pref));
+        start.setOnClickListener(v -> requestVpnThenStart());
         root.addView(start);
 
         Button stop = new Button(this);
         stop.setText("STOP");
         stop.setOnClickListener(v -> {
+            Intent stopIntent = new Intent(this, HopVpnService.class);
+            stopIntent.setAction(HopVpnService.ACTION_STOP);
+            startService(stopIntent);
             HopNative.stop();
             status.setText("berhenti");
         });
@@ -63,7 +70,7 @@ public class MainActivity extends Activity {
 
         status = new TextView(this);
         status.setTextColor(Color.WHITE);
-        status.setText("SOCKS5 lokal saja dulu; mode VPN belum aktif.");
+        status.setText("Isi server + PSK, lalu START.");
         root.addView(status);
 
         ScrollView scroll = new ScrollView(this);
@@ -84,7 +91,24 @@ public class MainActivity extends Activity {
         return e;
     }
 
-    private void startClient(SharedPreferences pref) {
+    private void requestVpnThenStart() {
+        Intent prepare = VpnService.prepare(this);
+        if (prepare != null) {
+            startActivityForResult(prepare, REQ_VPN);
+        } else {
+            startClient();
+        }
+    }
+
+    @Override protected void onActivityResult(int req, int result, Intent data) {
+        super.onActivityResult(req, result, data);
+        if (req == REQ_VPN) {
+            if (result == RESULT_OK) startClient();
+            else status.setText("izin VPN ditolak");
+        }
+    }
+
+    private void startClient() {
         String server = serverInput.getText().toString().trim();
         String psk = pskInput.getText().toString().trim();
         String socks = socksInput.getText().toString().trim();
@@ -105,7 +129,10 @@ public class MainActivity extends Activity {
                 w.write("verbose = true\n");
             }
             HopNative.start(cfg.getAbsolutePath());
-            status.setText("jalan: SOCKS5 127.0.0.1:" + socks
+            Intent vpn = new Intent(this, HopVpnService.class);
+            vpn.putExtra("socksPort", Integer.parseInt(socks));
+            startService(vpn);
+            status.setText("VPN jalan: TUN -> SOCKS5 127.0.0.1:" + socks
                     + " -> " + server + " (hop 20000-31999)");
         } catch (Exception e) {
             status.setText("gagal: " + e.getMessage());
