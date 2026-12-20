@@ -8,3 +8,5 @@ android/app/build/
 android/app/src/main/jniLibs/
 android/.gradle/
 *.apk
+android/tun2socks/libs/
+android/tun2socks/obj/

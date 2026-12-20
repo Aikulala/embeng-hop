@@ -82,17 +82,19 @@ Client:
 
 Lalu arahkan aplikasi ke SOCKS5 127.0.0.1:1080 (TCP + UDP ASSOCIATE).
 
-## APK (scaffold)
+## APK (VPN)
 
-`android/` = proyek Gradle (Java, tanpa AndroidX), UI isi server+PSK,
-engine C jalan in-process via JNI (`libhopjni.so`), SOCKS5 lokal.
-CI membangun client arm64 + JNI + APK debug. Versi tampil di UI:
-0.1.0-hop1.
-
-**Belum jadi**: mode VPN/TUN. `HopVpnService` baru scaffold +
-`protect()` callback sudah ter-wire ke native; jembatan TUN->SOCKS5
-(hev-socks5-tunnel) belum di-vendor, jadi TUN sengaja belum
-di-establish. APK belum pernah dites di HP.
+`android/` = proyek Gradle (Java, tanpa AndroidX), UI isi server+PSK.
+START menjalankan engine C in-process via JNI (`libhopjni.so`, SOCKS5
+lokal) lalu `HopVpnService`: TUN 10.0.0.2/32 + fd00::2/128, route
+0.0.0.0/0 + ::/0, DNS 1.1.1.1, MTU 1500, aplikasi sendiri di-disallow
+dan socket UDP tunnel di-`protect()`. Paket TUN ditarik
+hev-socks5-tunnel 2.11.0 (`libhoptun.so`, bridge JNI di
+`android/tun2socks/jni/`, hev di-clone CI dari tag 2.11.0 — bukan
+di-vendor ke repo) ke SOCKS5 lokal engine. CI membangun client arm64
++ JNI + libhoptun + APK debug. Versi tampil di UI: 0.1.0-hop2.
+APK belum pernah dites di HP; CI hijau = bukti compile, bukan bukti
+VPN jalan.
 
 ## Batasan jujur
 
@@ -117,6 +119,6 @@ src/main.c         entry (default mode dari -DHOP_DEFAULT_SERVER)
 third_party/       monocypher + ikcp (lihat third_party/README.md)
 tests/             test_wire.c, integration.py, udp_shim.c (test lokal)
 deploy/            install.sh, systemd unit, nftables, sysctl, rollback
-android/           APK scaffold + JNI
+android/           APK VPN + JNI + tun2socks (bridge hev)
 .github/workflows/ build linux+test+sanitizer, android client+APK
 ```
