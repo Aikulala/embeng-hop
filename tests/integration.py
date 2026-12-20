@@ -144,6 +144,16 @@ def main():
         s.close()
     check("SOCKS CONNECT domain", t_domain)
 
+    def t_ipv6_reject():
+        s = socket.create_connection(("127.0.0.1", SOCKS1), timeout=5)
+        s.sendall(b"\x05\x01\x00"); assert s.recv(2) == b"\x05\x00"
+        req = b"\x05\x01\x00\x04" + socket.inet_pton(socket.AF_INET6, "2606:4700:4700::1111") + struct.pack("!H", 443)
+        s.sendall(req)
+        r = s.recv(10)
+        assert len(r) == 10 and r[1] == 4, f"ipv6 harus ditolak cepat rep=4, dapat {r!r}"
+        s.close()
+    check("SOCKS CONNECT IPv6 ditolak cepat (VPS IPv4-only)", t_ipv6_reject)
+
     def t_udp_assoc():
         ctrl = socket.create_connection(("127.0.0.1", SOCKS1), timeout=10)
         ctrl.sendall(b"\x05\x01\x00"); assert ctrl.recv(2) == b"\x05\x00"
