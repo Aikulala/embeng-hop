@@ -134,31 +134,40 @@ int hop_seal(const hop_wire_cfg *w, int is_client, uint64_t sid, uint64_t seq,
     return (int)(w->prefix_len + HOP_NONCE_LEN + plain_len + HOP_MAC_LEN);
 }
 
-int hop_open(const hop_wire_cfg *w, int is_client,
+int hop_open_ex(const hop_wire_cfg *w, int is_client,
              const uint8_t *pkt, size_t pkt_len,
              uint64_t *sid, uint64_t *seq, uint8_t *type,
              const uint8_t **payload_out, size_t *payload_len,
              uint8_t *plain_buf, size_t plain_cap){
     size_t min_len = w->prefix_len + HOP_NONCE_LEN + HOP_HDR_LEN + HOP_MAC_LEN;
-    if(pkt_len < min_len || pkt_len > HOP_MAX_DATAGRAM) return -1;
-    if(w->prefix_len && memcmp(pkt, w->prefix, w->prefix_len) != 0) return -1;
+    if(pkt_len < min_len || pkt_len > HOP_MAX_DATAGRAM) return HOP_OPEN_DROP_LEN;
+    if(w->prefix_len && memcmp(pkt, w->prefix, w->prefix_len) != 0) return HOP_OPEN_DROP_LEN;
     size_t plain_len = pkt_len - w->prefix_len - HOP_NONCE_LEN - HOP_MAC_LEN;
-    if(plain_len > plain_cap) return -1;
+    if(plain_len > plain_cap) return HOP_OPEN_DROP_LEN;
     const uint8_t *nonce = pkt + w->prefix_len;
     const uint8_t *key = is_client ? w->key_s2c : w->key_c2s;
     int rc = crypto_aead_unlock(plain_buf, nonce + HOP_NONCE_LEN + plain_len,
                                 key, nonce, pkt, w->prefix_len + HOP_NONCE_LEN,
                                 nonce + HOP_NONCE_LEN, plain_len);
-    if(rc != 0) return -1;
+    if(rc != 0) return HOP_OPEN_DROP_AEAD;
     size_t plen = get16(plain_buf + 17);
     size_t pad  = get16(plain_buf + 19);
-    if(HOP_HDR_LEN + plen + pad != plain_len) return -1;
+    if(HOP_HDR_LEN + plen + pad != plain_len) return HOP_OPEN_DROP_LEN;
     *sid = get64(plain_buf);
     *seq = get64(plain_buf + 8);
     *type = plain_buf[16];
     *payload_out = plain_buf + HOP_HDR_LEN;
     *payload_len = plen;
-    return 0;
+    return HOP_OPEN_OK;
+}
+int hop_open(const hop_wire_cfg *w, int is_client,
+             const uint8_t *pkt, size_t pkt_len,
+             uint64_t *sid, uint64_t *seq, uint8_t *type,
+             const uint8_t **payload_out, size_t *payload_len,
+             uint8_t *plain_buf, size_t plain_cap){
+    return hop_open_ex(w, is_client, pkt, pkt_len, sid, seq, type,
+                       payload_out, payload_len, plain_buf, plain_cap)
+           == HOP_OPEN_OK ? 0 : -1;
 }
 
 int hop_replay_check(hop_replay *r, uint64_t seq){

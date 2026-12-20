@@ -69,6 +69,7 @@ struct session {
     ev_t ev;
     uint64_t sid; ikcpcb *kcp; hop_replay replay; uint64_t seq_out;
     struct sockaddr_storage peer; socklen_t peer_len; int have_peer;
+    int seen_reply; /* paket AEAD valid pertama sudah diterima */
     buf_t kcp_in;
     stream_t *streams; assoc_t *assocs;
     uint64_t last_seen_ms;
@@ -103,6 +104,10 @@ struct engine {
     uint64_t next_gen;
     unsigned long auth_fail; uint64_t auth_fail_log_ms;
     unsigned long replay_drop; uint64_t replay_log_ms;
+    /* statistik UDP tunnel (diagnostik panel APK, tanpa PSK) */
+    unsigned long long udp_tx, udp_tx_err, udp_rx;
+    unsigned long long drop_len, drop_aead, drop_sid;
+    uint64_t next_stats_ms;
     uint64_t last_rx_ms;    /* client: paket AEAD valid terakhir */
     /* deferred free: objek mati di batch ini, free di akhir batch */
     void *graveyard[512]; int grave_n;
@@ -145,6 +150,26 @@ static void logf_(engine_t *e, const char *fmt, ...){
 }
 static void log_always(const char *fmt, ...){
     va_list ap; va_start(ap, fmt); emit_log(fmt, ap); va_end(ap);
+}
+static int sock_port(int fd){
+    struct sockaddr_storage sa; socklen_t sl = sizeof sa;
+    if(fd < 0 || getsockname(fd, (void*)&sa, &sl) != 0) return 0;
+    if(sa.ss_family == AF_INET)
+        return ntohs(((struct sockaddr_in*)&sa)->sin_port);
+    if(sa.ss_family == AF_INET6)
+        return ntohs(((struct sockaddr_in6*)&sa)->sin6_port);
+    return 0;
+}
+/* Satu baris penentu: udp_rx=0 = balasan hilang di jalur/socket,
+ * udp_rx>0 + drop_* naik = paket sampai tapi dibuang client. */
+static void log_udp_stats(engine_t *e){
+    log_always("UDP_STATS udp_tx=%llu udp_tx_err=%llu udp_rx=%llu "
+               "drop_len=%llu drop_aead=%llu drop_sid=%llu "
+               "drop_replay=%lu port_lokal=%d port_tujuan=%d",
+               e->udp_tx, e->udp_tx_err, e->udp_rx,
+               e->drop_len, e->drop_aead, e->drop_sid, e->replay_drop,
+               e->cur_sock ? sock_port(e->cur_sock->fd) : 0,
+               e->cfg->is_server ? e->cfg->listen_port : e->dest_port);
 }
 static int buf_append(buf_t *b, const void *data, size_t len){
     if(b->off && b->off == b->len){ b->off = b->len = 0; }
@@ -330,19 +355,20 @@ static void send_wire(engine_t *e, session_t *s, uint8_t type,
     uint8_t pkt[HOP_MAX_DATAGRAM];
     int n = hop_seal(&e->wire, !e->cfg->is_server, s->sid, ++s->seq_out,
                      type, payload, len, pkt, sizeof pkt);
-    if(n < 0){ logf_(e, "seal failed len=%zu", len); return; }
+    if(n < 0){ e->udp_tx_err++; logf_(e, "seal failed len=%zu", len); return; }
     const struct sockaddr *dst; socklen_t dl;
     if(e->cfg->is_server){
-        if(!s->have_peer) return;
+        if(!s->have_peer){ e->udp_tx_err++; return; }
         dst = (void*)&s->peer; dl = s->peer_len;
     } else {
         dst = (void*)&e->server_addr; dl = e->server_len;
     }
     ssize_t sent = sendto(e->cur_sock->fd, pkt, (size_t)n, 0, dst, dl);
     if(sent > 0){
+        e->udp_tx++;
         e->last_tx_ms = now_ms();
         e->bytes_since_hop += sent;
-    }
+    } else e->udp_tx_err++;
 }
 static int kcp_output(const char *buf, int len, ikcpcb *kcp, void *user){
     (void)kcp;
@@ -882,7 +908,10 @@ static session_t *new_session(engine_t *e, uint64_t sid){
         ikcp_release(s->kcp); free(s); return NULL;
     }
     s->next = e->sessions; e->sessions = s;
-    log_always("SESSION_OK sid=%016llx %s", (unsigned long long)sid,
+    /* SESSION_NEW = sid dibuat lokal (client: belum tentu server
+     * membalas). SESSION_OK baru dicetak saat paket AEAD valid
+     * pertama untuk sid ini benar-benar diterima. */
+    log_always("SESSION_NEW sid=%016llx %s", (unsigned long long)sid,
                e->cfg->is_server ? "server" : "client");
     return s;
 }
@@ -910,11 +939,15 @@ static int on_udp_packet(engine_t *e, udpsock_t *us){
     struct sockaddr_storage src; socklen_t sl = sizeof src;
     ssize_t n = udp_recv(us->fd, pkt, sizeof pkt, &src, &sl);
     if(n < 0) return 0; /* EAGAIN: drain selesai */
+    e->udp_rx++;
     uint64_t sid, seq; uint8_t type;
     const uint8_t *payload; size_t plen;
-    if(hop_open(&e->wire, !e->cfg->is_server, pkt, (size_t)n,
+    int open_rc = hop_open_ex(&e->wire, !e->cfg->is_server, pkt, (size_t)n,
                 &sid, &seq, &type, &payload, &plen,
-                plain, sizeof plain) != 0){
+                plain, sizeof plain);
+    if(open_rc != HOP_OPEN_OK){
+        if(open_rc == HOP_OPEN_DROP_LEN) e->drop_len++;
+        else e->drop_aead++;
         /* anti-probing: silent drop, rate-limited log */
         e->auth_fail++;
         uint64_t t = now_ms();
@@ -924,12 +957,13 @@ static int on_udp_packet(engine_t *e, udpsock_t *us){
         }
         return 1;
     }
-    if(type < HOP_PKT_KCP || type > HOP_PKT_PONG) return 1;
+    if(type < HOP_PKT_KCP || type > HOP_PKT_PONG){ e->drop_len++; return 1; }
     session_t *s;
     if(e->cfg->is_server){
         s = find_session(e, sid);
         if(!s){
             if(count_sessions(e) >= e->cfg->max_sessions){
+                e->drop_sid++;
                 logf_(e, "session cap tercapai (%d)",
                       e->cfg->max_sessions);
                 return 1;
@@ -939,7 +973,7 @@ static int on_udp_packet(engine_t *e, udpsock_t *us){
         if(!s) return 1;
     } else {
         s = e->client_sess;
-        if(!s || sid != s->sid) return 1;
+        if(!s || sid != s->sid){ e->drop_sid++; return 1; }
     }
     if(!e->cfg->is_server && s->replay.started &&
        seq > s->replay.highest + 1000000)
@@ -954,6 +988,12 @@ static int on_udp_packet(engine_t *e, udpsock_t *us){
         return 1;
     }
     e->last_rx_ms = now_ms();
+    if(!s->seen_reply){
+        s->seen_reply = 1;
+        log_always("SESSION_OK sid=%016llx %s balasan_valid_pertama",
+                   (unsigned long long)s->sid,
+                   e->cfg->is_server ? "server" : "client");
+    }
     /* only now may the peer address move (hop / NAT rebinding) */
     if(e->cfg->is_server){
         memcpy(&s->peer, &src, sl); s->peer_len = sl; s->have_peer = 1;
@@ -1273,10 +1313,12 @@ static void reset_client_session(engine_t *e){
                      e->cfg->kcp_resend, e->cfg->kcp_nc);
     }
     s->kcp_in.off = s->kcp_in.len = 0;
+    s->seen_reply = 0;
     memset(&s->replay, 0, sizeof s->replay);
     logf_(e, "sesi direset (server restart terdeteksi)");
 }
 static void rotate_client_session(engine_t *e){
+    log_udp_stats(e); /* bukti sebelum sid lama dibuang */
     uint64_t sid = 0;
     if(hop_random_u64(&sid) != 0 || !sid){
         logf_(e, "rotasi sesi gagal: CSPRNG");
@@ -1316,6 +1358,8 @@ static int epoll_timeout_ms(engine_t *e){
         }
     }
     if(!e->cfg->is_server){
+        if(e->next_stats_ms && e->next_stats_ms < best)
+            best = e->next_stats_ms;
         if(e->next_hop_ms < best) best = e->next_hop_ms;
         if(e->next_keepalive_ms < best) best = e->next_keepalive_ms;
         uint64_t dead = e->last_rx_ms + (uint64_t)e->cfg->dead_peer_ms;
@@ -1353,6 +1397,10 @@ static void tick(engine_t *e){
         }
     }
     if(!e->cfg->is_server){
+        if(e->next_stats_ms && t >= e->next_stats_ms){
+            log_udp_stats(e);
+            e->next_stats_ms = t + 5000;
+        }
         if(e->client_sess && t - e->last_rx_ms >=
                (uint64_t)e->cfg->dead_peer_ms &&
            e->last_tx_ms > e->last_rx_ms)
@@ -1483,6 +1531,7 @@ int hop_run(const hop_config *cfg){
         e.next_keepalive_ms = e.last_tx_ms + rand_range_or(
             (uint32_t)cfg->keepalive_ms_min, (uint32_t)cfg->keepalive_ms_max,
             (uint32_t)cfg->keepalive_ms_min);
+        e.next_stats_ms = now_ms() + 5000;
         /* hello ping so server learns the session immediately */
         uint8_t ts[8] = {0};
         send_wire(&e, e.client_sess, HOP_PKT_PING, ts, sizeof ts);

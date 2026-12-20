@@ -39,6 +39,17 @@ int hop_seal(const hop_wire_cfg *w, int is_client, uint64_t sid, uint64_t seq,
              uint8_t type, const uint8_t *payload, size_t payload_len,
              uint8_t *out, size_t out_cap);
 
+/* Alasan drop hop_open_ex, buat statistik diagnostik client. */
+enum hop_open_result {
+    HOP_OPEN_OK = 0,
+    HOP_OPEN_DROP_LEN = 1,       /* kependekan / prefix / header rusak */
+    HOP_OPEN_DROP_AEAD = 2       /* AEAD gagal (PSK salah / paket rusak) */
+};
+int hop_open_ex(const hop_wire_cfg *w, int is_client,
+             const uint8_t *pkt, size_t pkt_len,
+             uint64_t *sid, uint64_t *seq, uint8_t *type,
+             const uint8_t **payload_out, size_t *payload_len,
+             uint8_t *plain_buf, size_t plain_cap);
 /* Open one packet. Returns 0 ok, -1 = silent drop (auth fail / malformed).
  * payload_out points into plain_buf (caller-provided, >= HOP_MAX_DATAGRAM). */
 int hop_open(const hop_wire_cfg *w, int is_client,
