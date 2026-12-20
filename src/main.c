@@ -16,7 +16,8 @@ static void usage(const char *argv0){
 "  --listen host:port     server: UDP bind (default 0.0.0.0:19443)\n"
 "  --socks host:port      client: SOCKS5 bind (default 127.0.0.1:1080)\n"
 "  --server host          client: host/IP server\n"
-"  --port-range lo-hi     rentang hop (default 20000-31999)\n"
+"  --fixed-port N         port UDP tujuan tetap, tanpa hop/rebind (default 443; 0=hop)\n"
+"  --port-range lo-hi     rentang hop eksplisit (mematikan fixed_port)\n"
 "  --mtu N                MTU datagram (default 700)\n"
 "  --pad lo-hi            padding acak (default 0-16)\n"
 "  --mimic-prefix-hex hex prefix mimic (default: whitened, tanpa prefix)\n"
@@ -47,6 +48,7 @@ int main(int argc, char **argv){
         struct { const char *flag; const char *key; } map[] = {
             {"--psk","psk"}, {"--listen","listen"}, {"--socks","socks"},
             {"--server","server"}, {"--port-range","port_range"},
+            {"--fixed-port","fixed_port"},
             {"--mtu","mtu"}, {"--pad","pad"},
             {"--mimic-prefix-hex","mimic_prefix_hex"},
             {"--hop-ms","hop_ms"}, {"--hop-bytes","hop_bytes"},

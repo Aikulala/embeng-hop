@@ -1260,6 +1260,10 @@ static udpsock_t *new_udp_sock(engine_t *e, int family){
     return us;
 }
 static void schedule_hop(engine_t *e){
+    if(e->cfg->fixed_port > 0){
+        e->next_hop_ms = UINT64_MAX; e->hop_quota = 1L<<30;
+        e->bytes_since_hop = 0; return;
+    }
     e->next_hop_ms = now_ms() + rand_range_or(
         (uint32_t)e->cfg->hop_ms_min, (uint32_t)e->cfg->hop_ms_max,
         (uint32_t)e->cfg->hop_ms_min);
@@ -1269,6 +1273,7 @@ static void schedule_hop(engine_t *e){
     e->bytes_since_hop = 0;
 }
 static void do_hop(engine_t *e){
+    if(e->cfg->fixed_port > 0) return; /* tanpa hop, tanpa rebind */
     int port = e->dest_port;
     for(int i = 0; i < 16 && port == e->dest_port; i++)
         port = (int)rand_range_or((uint32_t)e->cfg->port_lo,
@@ -1360,7 +1365,7 @@ static int epoll_timeout_ms(engine_t *e){
     if(!e->cfg->is_server){
         if(e->next_stats_ms && e->next_stats_ms < best)
             best = e->next_stats_ms;
-        if(e->next_hop_ms < best) best = e->next_hop_ms;
+        if(e->cfg->fixed_port <= 0 && e->next_hop_ms < best) best = e->next_hop_ms;
         if(e->next_keepalive_ms < best) best = e->next_keepalive_ms;
         uint64_t dead = e->last_rx_ms + (uint64_t)e->cfg->dead_peer_ms;
         if(dead < best) best = dead;
@@ -1405,7 +1410,8 @@ static void tick(engine_t *e){
                (uint64_t)e->cfg->dead_peer_ms &&
            e->last_tx_ms > e->last_rx_ms)
             rotate_client_session(e);
-        if(t >= e->next_hop_ms || e->bytes_since_hop >= e->hop_quota)
+        if(e->cfg->fixed_port <= 0 &&
+           (t >= e->next_hop_ms || e->bytes_since_hop >= e->hop_quota))
             do_hop(e);
         if(t >= e->next_keepalive_ms){
             if(t - e->last_tx_ms >= (uint64_t)e->cfg->keepalive_ms_min){
@@ -1489,12 +1495,13 @@ int hop_run(const hop_config *cfg){
             fprintf(stderr, "resolver worker gagal start\n");
             close(us->fd); free(us); close(e.ep); return 1;
         }
-        fprintf(stderr, "[hop] server udp %s:%d hop-range %d-%d mtu %d\n",
-                cfg->listen_host, cfg->listen_port,
+        fprintf(stderr, "[hop] server udp %s:%d fixed %d hop-range %d-%d mtu %d\n",
+                cfg->listen_host, cfg->listen_port, cfg->fixed_port,
                 cfg->port_lo, cfg->port_hi, cfg->wire.mtu);
     } else {
         if(!cfg->server_host[0]){ fprintf(stderr, "server belum diset\n"); return 2; }
-        e.dest_port = (int)rand_range_or((uint32_t)cfg->port_lo,
+        e.dest_port = cfg->fixed_port > 0 ? cfg->fixed_port :
+            (int)rand_range_or((uint32_t)cfg->port_lo,
                                          (uint32_t)cfg->port_hi,
                                          (uint32_t)cfg->port_lo);
         if(resolve_host(cfg->server_host, e.dest_port, SOCK_DGRAM, 0,
@@ -1535,9 +1542,14 @@ int hop_run(const hop_config *cfg){
         /* hello ping so server learns the session immediately */
         uint8_t ts[8] = {0};
         send_wire(&e, e.client_sess, HOP_PKT_PING, ts, sizeof ts);
-        fprintf(stderr, "[hop] client socks %s:%d -> %s hop %d-%d (awal %d)\n",
-                cfg->listen_host, cfg->listen_port, cfg->server_host,
-                cfg->port_lo, cfg->port_hi, e.dest_port);
+        if(cfg->fixed_port > 0)
+            fprintf(stderr, "[hop] client socks %s:%d -> %s fixed udp %d (tanpa hop/rebind)\n",
+                    cfg->listen_host, cfg->listen_port, cfg->server_host,
+                    e.dest_port);
+        else
+            fprintf(stderr, "[hop] client socks %s:%d -> %s hop %d-%d (awal %d)\n",
+                    cfg->listen_host, cfg->listen_port, cfg->server_host,
+                    cfg->port_lo, cfg->port_hi, e.dest_port);
     }
 
     struct epoll_event events[128];
