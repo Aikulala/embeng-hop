@@ -1,0 +1,15 @@
+package com.embeng.hop;
+
+/** Jembatan JNI ke engine C (libhopjni.so, dibangun CI dari src/). */
+public class HopNative {
+    static { System.loadLibrary("hopjni"); }
+
+    public static native void start(String configPath);
+    public static native void stop();
+
+    /** Dipanggil dari native tiap socket UDP client baru dibuat,
+     *  supaya trafik tunnel tidak masuk TUN sendiri. */
+    public static boolean protectFd(int fd) {
+        return HopVpnService.protectFd(fd);
+    }
+}
