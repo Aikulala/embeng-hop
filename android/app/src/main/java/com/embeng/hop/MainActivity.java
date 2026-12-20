@@ -1,7 +1,6 @@
 package com.embeng.hop;
 
 import android.Manifest;
-import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -12,13 +11,20 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.ViewGroup;
-import android.widget.Button;
-import android.widget.EditText;
+import android.view.Gravity;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
-import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import androidx.appcompat.app.AppCompatActivity;
+
+import com.google.android.material.button.MaterialButton;
+import com.google.android.material.card.MaterialCardView;
+import com.google.android.material.materialswitch.MaterialSwitch;
+import com.google.android.material.textfield.TextInputEditText;
+import com.google.android.material.textfield.TextInputLayout;
 
 import java.io.File;
 import java.io.FileWriter;
@@ -34,10 +40,10 @@ import java.net.Socket;
  *  hev; SOCKS mode: HopSocksService (FGS saja).
  *  Server domain di-resolve engine C via getaddrinfo AF_UNSPEC, jadi
  *  aman di jaringan seluler IPv6-only/NAT64 walau VPS IPv4-only. */
-public class MainActivity extends Activity {
-    private EditText serverInput, pskInput, socksInput;
-    private Switch vpnSwitch;
-    private Button toggle;
+public class MainActivity extends AppCompatActivity {
+    private TextInputEditText serverInput, pskInput, socksInput;
+    private MaterialSwitch vpnSwitch;
+    private MaterialButton toggle;
     private TextView status, logView;
     private SharedPreferences pref;
     private boolean starting;
@@ -62,53 +68,101 @@ public class MainActivity extends Activity {
                     REQ_NOTIF);
         }
 
+        int dp = (int) getResources().getDisplayMetrics().density;
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(48, 48, 48, 48);
+        root.setPadding(20 * dp, 24 * dp, 20 * dp, 24 * dp);
         root.setBackgroundColor(Color.parseColor("#0F0F0F"));
+
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(R.drawable.ic_launcher_foreground);
+        LinearLayout.LayoutParams iconLp =
+                new LinearLayout.LayoutParams(84 * dp, 84 * dp);
+        iconLp.gravity = Gravity.CENTER_HORIZONTAL;
+        root.addView(icon, iconLp);
 
         TextView title = new TextView(this);
         title.setText("Embeng Hop");
-        title.setTextSize(28);
+        title.setTextSize(30);
+        title.setGravity(Gravity.CENTER);
         title.setTextColor(Color.parseColor("#4ADE80"));
         root.addView(title);
 
         TextView ver = new TextView(this);
-        ver.setText("versi 0.1.0-hop3 • tunnel UDP port-hopping");
+        ver.setText("versi 0.1.0-hop4 • UDP VPN port-hopping");
+        ver.setGravity(Gravity.CENTER);
         ver.setTextColor(Color.parseColor("#AAAAAA"));
         root.addView(ver);
 
-        serverInput = field(root, "Server (IP/domain VPS)",
+        MaterialCardView card = new MaterialCardView(this);
+        card.setRadius(20 * dp);
+        card.setCardElevation(0);
+        card.setCardBackgroundColor(Color.parseColor("#1A1A1A"));
+        card.setStrokeColor(Color.parseColor("#2A2A2A"));
+        card.setStrokeWidth(dp);
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(18 * dp, 18 * dp, 18 * dp, 18 * dp);
+        serverInput = field(form, "Server (IP/domain VPS)",
                 pref.getString("server", ""));
-        pskInput = field(root, "PSK (64 hex)", pref.getString("psk", ""));
-        socksInput = field(root, "Port SOCKS5 lokal",
+        pskInput = field(form, "PSK (64 hex)", pref.getString("psk", ""));
+        socksInput = field(form, "Port SOCKS5 lokal",
                 pref.getString("socks", "1080"));
 
-        vpnSwitch = new Switch(this);
+        vpnSwitch = new MaterialSwitch(this);
         vpnSwitch.setText("VPN Mode (TUN) — mati = SOCKS5 Only");
         vpnSwitch.setTextColor(Color.WHITE);
         vpnSwitch.setChecked(pref.getBoolean("vpnMode", true));
-        root.addView(vpnSwitch);
+        form.addView(vpnSwitch);
+        card.addView(form);
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardLp.topMargin = 20 * dp;
+        root.addView(card, cardLp);
 
-        toggle = new Button(this);
+        toggle = new MaterialButton(this);
+        toggle.setCornerRadius(28 * dp);
+        toggle.setTextSize(17);
         toggle.setOnClickListener(v -> {
             if (isRunning()) stopAll();
             else if (vpnSwitch.isChecked()) requestVpnThenStart();
             else startClient();
         });
-        root.addView(toggle);
+        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 56 * dp);
+        btnLp.topMargin = 18 * dp;
+        root.addView(toggle, btnLp);
 
         status = new TextView(this);
         status.setTextColor(Color.WHITE);
-        root.addView(status);
+        status.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        stLp.topMargin = 14 * dp;
+        root.addView(status, stLp);
 
+        MaterialCardView logCard = new MaterialCardView(this);
+        logCard.setRadius(16 * dp);
+        logCard.setCardElevation(0);
+        logCard.setCardBackgroundColor(Color.parseColor("#050C08"));
+        logCard.setStrokeColor(Color.parseColor("#1E3A2A"));
+        logCard.setStrokeWidth(dp);
         logView = new TextView(this);
         logView.setTextColor(Color.parseColor("#4ADE80"));
         logView.setTextSize(12);
         logView.setTypeface(android.graphics.Typeface.MONOSPACE);
-        root.addView(logView);
+        logView.setPadding(14 * dp, 14 * dp, 14 * dp, 14 * dp);
+        logCard.addView(logView);
+        LinearLayout.LayoutParams logLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        logLp.topMargin = 16 * dp;
+        root.addView(logCard, logLp);
 
         ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
         scroll.addView(root, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -147,14 +201,22 @@ public class MainActivity extends Activity {
         logView.setText(HopLog.dump());
     }
 
-    private EditText field(LinearLayout root, String hint, String value) {
-        EditText e = new EditText(this);
-        e.setHint(hint);
+    private TextInputEditText field(LinearLayout root, String hint,
+                                    String value) {
+        int dp = (int) getResources().getDisplayMetrics().density;
+        TextInputLayout layout = new TextInputLayout(this, null,
+                com.google.android.material.R.style
+                        .Widget_Material3_TextInputLayout_OutlinedBox);
+        layout.setHint(hint);
+        TextInputEditText e = new TextInputEditText(layout.getContext());
         e.setText(value);
-        e.setTextColor(Color.WHITE);
-        e.setHintTextColor(Color.parseColor("#777777"));
         e.setSingleLine(true);
-        root.addView(e);
+        layout.addView(e);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = 12 * dp;
+        root.addView(layout, lp);
         return e;
     }
 
@@ -219,12 +281,16 @@ public class MainActivity extends Activity {
                     w.write("psk = " + psk + "\n");
                     w.write("socks = 127.0.0.1:" + socksPort + "\n");
                     w.write("port_range = 20000-31999\n");
-                    w.write("verbose = true\n");
+                    w.write("verbose = false\n");
                 }
                 HopLog.add("engine start, mode "
                         + (vpnMode ? "VPN/TUN" : "SOCKS5-only")
                         + ", server " + server);
-                HopNative.start(cfg.getAbsolutePath());
+                if (!HopNative.start(cfg.getAbsolutePath())) {
+                    HopLog.add("engine menolak start (state belum berhenti)");
+                    ui.post(() -> { starting = false; refreshState(); });
+                    return;
+                }
                 if (!waitSocksReady(socksPort, 5000)) {
                     HopNative.stop();
                     HopLog.add("SOCKS lokal tidak siap dalam 5 dtk, batal");

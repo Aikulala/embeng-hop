@@ -4,7 +4,7 @@ package com.embeng.hop;
 public class HopNative {
     static { System.loadLibrary("hopjni"); }
 
-    public static native void start(String configPath);
+    public static native boolean start(String configPath);
     public static native void stop();
 
     /** Dipanggil dari native tiap socket UDP client baru dibuat,
