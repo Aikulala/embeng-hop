@@ -11,3 +11,8 @@
 Vendored apa adanya, tidak dimodifikasi. Kompilasi vendored memakai
 -Wno-unused-parameter (upstream ikcp punya unused parameter);
 kode embeng-hop sendiri tetap -Wall -Wextra -Werror.
+
+- hev-socks5-tunnel 2.11.0 (github.com/heiher/hev-socks5-tunnel, MIT)
+  TIDAK di-vendor di sini: CI clone tag 2.11.0 (recursive) lalu
+  ndk-build bridge kita di `android/tun2socks/jni/` jadi
+  `libhoptun.so`. Pola sama dengan EmbengDNS-v3.
