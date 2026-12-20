@@ -9,6 +9,11 @@ public class HopNative {
 
     /** Dipanggil dari native tiap socket UDP client baru dibuat,
      *  supaya trafik tunnel tidak masuk TUN sendiri. */
+    /** Trace engine C (tanpa PSK) ke panel log. */
+    public static void onNativeLog(String line) {
+        HopLog.add(line);
+    }
+
     public static boolean protectFd(int fd) {
         return HopVpnService.protectFd(fd);
     }
