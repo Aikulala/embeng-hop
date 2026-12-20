@@ -220,6 +220,10 @@ def main():
         u.sendto(payload, bnd)
         d, _ = u.recvfrom(65536)
         assert d[10:] == b"echo:ping-udp", d
+        big = bytes(range(256)) * 6  # 1536B: dulu gagal seal, kini fragmen
+        u.sendto(payload[:10] + big, bnd)
+        d, _ = u.recvfrom(65536)
+        assert d[10:] == b"echo:" + big, len(d)
         ctrl.close(); u.close()
     check("SOCKS UDP ASSOCIATE echo", t_udp_assoc)
 
@@ -409,7 +413,8 @@ def main():
         "SESSION_OK muncul sebelum SESSION_NEW"
     assert "UDP_STATS udp_tx=" in cli and "udp_rx=" in cli and \
         "drop_aead=" in cli and "port_lokal=" in cli and \
-        "port_tujuan=" in cli, "UDP_STATS tidak lengkap di log client"
+        "port_tujuan=" in cli and "tx_errno=" in cli and \
+        "tx_err_reason=" in cli, "UDP_STATS tidak lengkap di log client"
     # sanitizer error = gagal
     for log in ("/tmp/hop-srv.log", "/tmp/hop-cli1.log", "/tmp/hop-cli2.log"):
         txt = open(log, errors="ignore").read()
