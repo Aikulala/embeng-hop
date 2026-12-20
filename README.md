@@ -109,8 +109,15 @@ sendiri di-disallow dari VPN + socket tunnel di-`protect()`, jadi
 rebind port hopping bebas routing loop. Domain server di-resolve
 `getaddrinfo` `AF_UNSPEC` (socket ikut family hasil resolve), aman di
 seluler IPv6-only/NAT64. CI membangun client arm64 + JNI + libhoptun
-+ APK debug. Versi tampil di UI: 0.1.0-hop7. APK belum pernah dites
++ APK debug. Versi tampil di UI: 0.1.0-hop8. APK belum pernah dites
 di HP; CI hijau = bukti compile, bukan bukti VPN jalan.
+Panel log membedakan `SESSION_NEW` (sid dibuat lokal) dari
+`SESSION_OK ... balasan_valid_pertama` (paket AEAD valid pertama
+dari server benar-benar diterima), plus baris `UDP_STATS` tiap
+5 detik / saat rotasi sid: `udp_tx udp_tx_err udp_rx drop_len
+drop_aead drop_sid drop_replay port_lokal port_tujuan`.
+`udp_rx=0` = balasan hilang di jalur/socket; `udp_rx>0` dengan
+`drop_*` naik = paket sampai tapi dibuang client.
 
 ## Batasan jujur
 
