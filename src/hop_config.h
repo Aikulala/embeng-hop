@@ -19,6 +19,13 @@ struct hop_config {
     int  rebind_local;                 /* client make-before-break rebind */
     int  keepalive_ms_min, keepalive_ms_max;
     int  session_timeout_s;            /* server idle session cleanup */
+    int  max_sessions;                 /* server cap (RAM bound) */
+    int  max_streams_per_session;
+    int  max_udp_assocs_per_session;
+    int  allow_private_dest;           /* server outbound; default 0 */
+    int  dead_peer_ms;                 /* client rotasi sesi bila server diam */
+    int  dns_timeout_ms;               /* server resolver worker */
+    int  dns_delay_ms;                 /* diagnostik/test: tunda resolver */
     int  verbose;
 };
 

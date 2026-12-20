@@ -25,6 +25,12 @@ static void usage(const char *argv0){
 "  --no-rebind            jangan ganti port lokal saat hop\n"
 "  --keepalive-ms lo-hi   keepalive idle (default 8000-21000)\n"
 "  --session-timeout N    server: cleanup sesi idle detik (default 180)\n"
+"  --max-sessions N       server: batas sesi (default 64)\n"
+"  --max-streams N        batas stream per sesi (default 256)\n"
+"  --max-udp-assocs N     batas UDP assoc per sesi (default 64)\n"
+"  --allow-private-dest   server: izinkan tujuan private/loopback (test saja)\n"
+"  --dead-peer-ms N       client: rotasi sesi bila server diam (default 18000)\n"
+"  --dns-timeout-ms N     server: timeout resolver (default 5000)\n"
 "  -v                     verbose\n", argv0);
 }
 
@@ -46,6 +52,12 @@ int main(int argc, char **argv){
             {"--hop-ms","hop_ms"}, {"--hop-bytes","hop_bytes"},
             {"--keepalive-ms","keepalive_ms"},
             {"--session-timeout","session_timeout"},
+            {"--max-sessions","max_sessions"},
+            {"--max-streams","max_streams_per_session"},
+            {"--max-udp-assocs","max_udp_assocs_per_session"},
+            {"--dead-peer-ms","dead_peer_ms"},
+            {"--dns-timeout-ms","dns_timeout_ms"},
+            {"--dns-delay-ms","dns_delay_ms"},
             {"--kcp-mtu","kcp_mtu"},
         };
         int handled = 0;
@@ -53,7 +65,8 @@ int main(int argc, char **argv){
             if(!strcmp(a, map[m].flag)){
                 if(!v){ fprintf(stderr, "%s butuh nilai\n", a); return 2; }
                 if(hop_config_apply(&cfg, map[m].key, v) != 0){
-                    fprintf(stderr, "nilai buruk untuk %s: %s\n", a, v);
+                    fprintf(stderr, "nilai buruk untuk %s: %s\n", a,
+                            !strcmp(a, "--psk") ? "<redacted>" : v);
                     return 2;
                 }
                 i++; handled = 1; break;
@@ -68,6 +81,8 @@ int main(int argc, char **argv){
             i++;
         }
         else if(!strcmp(a, "--no-rebind")) cfg.rebind_local = 0;
+        else if(!strcmp(a, "--allow-private-dest"))
+            cfg.allow_private_dest = 1;
         else if(!strcmp(a, "-v") || !strcmp(a, "--verbose")) cfg.verbose = 1;
         else if(!strcmp(a, "-h") || !strcmp(a, "--help")){ usage(argv[0]); return 0; }
         else { fprintf(stderr, "opsi tak dikenal: %s\n", a); usage(argv[0]); return 2; }

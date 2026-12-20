@@ -57,9 +57,9 @@ typedef struct {
 /* Returns 1 if seq is fresh (and marks it), 0 if duplicate/too old. */
 int hop_replay_check(hop_replay *r, uint64_t seq);
 
-int  hop_random(void *buf, size_t len);          /* getrandom(2) */
-uint64_t hop_random_u64(void);
-uint32_t hop_random_range(uint32_t lo, uint32_t hi); /* inclusive */
+int  hop_random(void *buf, size_t len);          /* getrandom(2), fail-closed */
+int  hop_random_u64(uint64_t *out);
+int  hop_random_range(uint32_t lo, uint32_t hi, uint32_t *out); /* inclusive */
 int  hop_parse_psk_hex(const char *hex, uint8_t psk[HOP_PSK_LEN]);
 int  hop_parse_hex(const char *hex, uint8_t *out, size_t cap, size_t *len);
 
@@ -68,6 +68,7 @@ typedef struct hop_config hop_config;
 int hop_run(const hop_config *cfg);
 int hop_run_config_file(const char *path, int is_server);
 void hop_request_stop(void);
+void hop_clear_stop(void); /* sebelum start engine baru (JNI) */
 /* Android VpnService.protect() hook, called on each new client UDP socket. */
 void hop_set_protect_cb(int (*cb)(int fd));
 

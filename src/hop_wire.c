@@ -47,14 +47,19 @@ int hop_random(void *buf, size_t len){
     close(fd);
     return 0;
 }
-uint64_t hop_random_u64(void){ uint64_t v=0; hop_random(&v,sizeof v); return v; }
-uint32_t hop_random_range(uint32_t lo, uint32_t hi){
-    if(hi <= lo) return lo;
-    uint32_t span = hi - lo + 1;
-    uint32_t limit = UINT32_MAX - (UINT32_MAX % span);
-    uint32_t v;
-    do { v = (uint32_t)hop_random_u64(); } while(v >= limit);
-    return lo + (v % span);
+int hop_random_u64(uint64_t *out){
+    if(!out) return -1;
+    return hop_random(out, sizeof *out);
+}
+int hop_random_range(uint32_t lo, uint32_t hi, uint32_t *out){
+    if(!out) return -1;
+    if(hi <= lo){ *out = lo; return 0; }
+    uint64_t span = (uint64_t)hi - lo + 1;
+    uint64_t limit = UINT64_MAX - (UINT64_MAX % span);
+    uint64_t v;
+    do { if(hop_random_u64(&v) != 0) return -1; } while(v >= limit);
+    *out = lo + (uint32_t)(v % span);
+    return 0;
 }
 
 void hop_wire_init(hop_wire_cfg *w, const uint8_t psk[HOP_PSK_LEN]){
@@ -66,30 +71,42 @@ void hop_wire_init(hop_wire_cfg *w, const uint8_t psk[HOP_PSK_LEN]){
                          (const uint8_t*)s2c, sizeof s2c - 1);
 }
 
-static size_t choose_pad(const hop_wire_cfg *w, size_t payload_len, size_t room){
+/* -1 = CSPRNG gagal: seal wajib batal (fail-closed), bukan pad 0. */
+static int choose_pad(const hop_wire_cfg *w, size_t payload_len, size_t room,
+                      size_t *out){
+    uint32_t r;
     size_t pad;
     if(w->pad_buckets && payload_len < 200){
         static const size_t buckets[] = {192, 256, 384, 512, 640};
-        size_t target = buckets[hop_random_range(0, 4)];
-        size_t base = HOP_OVERHEAD + payload_len;
+        if(hop_random_range(0, 4, &r) != 0) return -1;
+        size_t target = buckets[r];
+        /* kontinu di dalam bucket (+0..63) supaya distribusi ukuran
+         * tidak jatuh ke 5 nilai diskret; prefix ikut dihitung. */
+        if(hop_random_range(0, 63, &r) != 0) return -1;
+        target += r;
+        size_t base = w->prefix_len + HOP_OVERHEAD + payload_len;
         pad = target > base ? target - base : 0;
     } else {
         int lo = w->pad_min < 0 ? 0 : w->pad_min;
         int hi = w->pad_max < lo ? lo : w->pad_max;
-        pad = hop_random_range((uint32_t)lo, (uint32_t)hi);
+        if(hop_random_range((uint32_t)lo, (uint32_t)hi, &r) != 0) return -1;
+        pad = r;
     }
     if(pad > room) pad = room;
-    return pad;
+    *out = pad;
+    return 0;
 }
 
 int hop_seal(const hop_wire_cfg *w, int is_client, uint64_t sid, uint64_t seq,
              uint8_t type, const uint8_t *payload, size_t payload_len,
              uint8_t *out, size_t out_cap){
+    if(w->mtu <= 0 || payload_len > HOP_MAX_DATAGRAM) return -1;
     size_t base = w->prefix_len + HOP_OVERHEAD + payload_len;
     if(base > (size_t)w->mtu || base > out_cap) return -1;
     size_t room = (size_t)w->mtu - base;
     if(room > out_cap - base) room = out_cap - base;
-    size_t pad = choose_pad(w, payload_len, room);
+    size_t pad;
+    if(choose_pad(w, payload_len, room, &pad) != 0) return -1;
     size_t plain_len = HOP_HDR_LEN + payload_len + pad;
 
     uint8_t plain[HOP_MAX_DATAGRAM];
@@ -100,11 +117,14 @@ int hop_seal(const hop_wire_cfg *w, int is_client, uint64_t sid, uint64_t seq,
     put16(plain + 17, (uint16_t)payload_len);
     put16(plain + 19, (uint16_t)pad);
     if(payload_len) memcpy(plain + HOP_HDR_LEN, payload, payload_len);
-    if(pad) hop_random(plain + HOP_HDR_LEN + payload_len, pad);
-
+    if(pad && hop_random(plain + HOP_HDR_LEN + payload_len, pad) != 0){
+        crypto_wipe(plain, plain_len); return -1;
+    }
     uint8_t *nonce = out + w->prefix_len;
     if(w->prefix_len) memcpy(out, w->prefix, w->prefix_len);
-    hop_random(nonce, HOP_NONCE_LEN);
+    if(hop_random(nonce, HOP_NONCE_LEN) != 0){
+        crypto_wipe(plain, plain_len); return -1;
+    }
     const uint8_t *key = is_client ? w->key_c2s : w->key_s2c;
     /* AD binds prefix + nonce so neither can be swapped by a middlebox. */
     crypto_aead_lock(nonce + HOP_NONCE_LEN, nonce + HOP_NONCE_LEN + plain_len,

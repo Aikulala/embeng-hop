@@ -14,7 +14,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -22,11 +24,16 @@
 #define FRAME_OPEN 1
 #define FRAME_DATA 2
 #define FRAME_CLOSE 3
+#define FRAME_UDP_CLOSE 4
 #define MAX_STREAM_OUT (4u*1024*1024)
 #define KCP_PAUSE_WAITSND 512
 
-enum ev_kind { EV_LISTENER, EV_UDP, EV_STREAM, EV_ASSOC };
-typedef struct { int kind; void *obj; } ev_t;
+enum ev_kind { EV_LISTENER, EV_UDP, EV_STREAM, EV_ASSOC, EV_DNS };
+/* ev menempel di objeknya. Objek yang ditutup di tengah batch
+ * epoll_wait TIDAK langsung di-free (deferred free): dead=1 +
+ * generation naik, memori baru dibebaskan di akhir batch, jadi
+ * event sisa di batch yang sama aman dilewati tanpa UAF. */
+typedef struct { int kind; void *obj; int dead; uint64_t gen; } ev_t;
 typedef struct { uint8_t *p; size_t len, cap, off; } buf_t;
 
 typedef struct engine engine_t;
@@ -36,6 +43,8 @@ typedef struct assoc assoc_t;
 
 struct stream {
     ev_t ev; int fd; uint32_t id; session_t *sess;
+    uint64_t gen;           /* token untuk hasil DNS async */
+    int dns_pending;
     int state;          /* client: 0 greet 1 request 2 established 3 udp-ctrl */
     int connecting;     /* server target connect in progress */
     int read_eof, want_close, paused;
@@ -48,11 +57,13 @@ struct stream {
 };
 struct assoc {
     ev_t ev; int fd; uint32_t id; session_t *sess;
+    uint64_t last_seen_ms;
     struct sockaddr_storage app; socklen_t app_len; int have_app;
     stream_t *ctrl;
     assoc_t *next;
 };
 struct session {
+    ev_t ev;
     uint64_t sid; ikcpcb *kcp; hop_replay replay; uint64_t seq_out;
     struct sockaddr_storage peer; socklen_t peer_len; int have_peer;
     buf_t kcp_in;
@@ -65,6 +76,15 @@ typedef struct udpsock {
     ev_t ev; int fd; uint64_t expiry_ms; /* 0 = current */
     struct udpsock *next;
 } udpsock_t;
+typedef struct dns_req {
+    int kind;               /* 1=tcp open, 2=udp datagram */
+    uint64_t sid; uint32_t id; uint64_t stream_gen;
+    char host[256]; uint16_t port;
+    uint8_t *data; size_t data_len;   /* udp payload copy */
+    uint64_t deadline_ms;
+    struct addrinfo *res; int err;
+    struct dns_req *next;
+} dns_req_t;
 struct engine {
     const hop_config *cfg;
     hop_wire_cfg wire;
@@ -77,12 +97,29 @@ struct engine {
     uint64_t next_hop_ms; long hop_quota; long bytes_since_hop;
     uint64_t last_tx_ms, next_keepalive_ms;
     uint32_t next_stream_id, next_assoc_id;
+    uint64_t next_gen;
     unsigned long auth_fail; uint64_t auth_fail_log_ms;
+    unsigned long replay_drop; uint64_t replay_log_ms;
+    uint64_t last_rx_ms;    /* client: paket AEAD valid terakhir */
+    /* deferred free: objek mati di batch ini, free di akhir batch */
+    void *graveyard[512]; int grave_n;
+    /* resolver worker (server): getaddrinfo di luar thread epoll */
+    pthread_t dns_threads[4]; int dns_started;
+    pthread_mutex_t dns_mu; pthread_cond_t dns_cond;
+    dns_req_t *dns_queue, *dns_q_tail; int dns_q_len;
+    dns_req_t *dns_results, *dns_r_tail;
+    int dns_shutdown; int dns_event_fd; ev_t dns_ev;
 };
 
+static session_t *find_session(engine_t *e, uint64_t sid);
+static void close_stream_notify(engine_t *e, session_t *s, stream_t *st);
+static void reset_client_session(engine_t *e);
+static void send_frame(session_t *s, uint8_t ftype, uint32_t id,
+                       const uint8_t *payload, size_t len);
 static volatile sig_atomic_t g_stop;
 static int (*g_protect_cb)(int fd);
 void hop_request_stop(void){ g_stop = 1; }
+void hop_clear_stop(void){ g_stop = 0; }
 void hop_set_protect_cb(int (*cb)(int fd)){ g_protect_cb = cb; }
 static void on_signal(int s){ (void)s; g_stop = 1; }
 
@@ -130,6 +167,54 @@ static uint32_t get32(const uint8_t *p){ return ((uint32_t)p[0]<<24)|((uint32_t)
 static void put16b(uint8_t *p, uint16_t v){ p[0]=v>>8; p[1]=v; }
 static uint16_t get16b(const uint8_t *p){ return (uint16_t)((p[0]<<8)|p[1]); }
 
+
+/* CSPRNG range dengan fallback non-prediktif untuk timing/port:
+ * kalau random gagal, pakai nilai lama/minimum (bukan rand()). */
+static uint32_t rand_range_or(uint32_t lo, uint32_t hi, uint32_t fallback){
+    uint32_t v;
+    return hop_random_range(lo, hi, &v) == 0 ? v : fallback;
+}
+static void defer_free(engine_t *e, void *obj){
+    if(e->grave_n < (int)(sizeof e->graveyard / sizeof e->graveyard[0]))
+        e->graveyard[e->grave_n++] = obj;
+    else free(obj); /* batch raksasa: tetap benar, cuma tidak deferred */
+}
+static void flush_graveyard(engine_t *e){
+    for(int i = 0; i < e->grave_n; i++) free(e->graveyard[i]);
+    e->grave_n = 0;
+}
+static int count_sessions(engine_t *e){
+    int n = 0; for(session_t *x = e->sessions; x; x = x->next) n++;
+    return n;
+}
+static int count_streams(session_t *s){
+    int n = 0; for(stream_t *x = s->streams; x; x = x->next) n++;
+    return n;
+}
+static int count_assocs(session_t *s){
+    int n = 0; for(assoc_t *x = s->assocs; x; x = x->next) n++;
+    return n;
+}
+/* Tujuan outbound server yang terlarang secara default: pemegang PSK
+ * tidak boleh mencapai loopback/LAN/metadata VPS. IPv6 selalu ditolak
+ * di server (VPS IPv4-only, tanpa outbound IPv6). */
+static int dest_blocked(engine_t *e, const struct sockaddr *sa){
+    if(sa->sa_family == AF_INET6) return 1;
+    if(sa->sa_family != AF_INET) return 1;
+    if(e->cfg->allow_private_dest) return 0;
+    uint32_t ip = ntohl(((const struct sockaddr_in*)sa)->sin_addr.s_addr);
+    uint32_t a = ip >> 24, b = (ip >> 16) & 0xff;
+    if(a == 0 || a == 127 || a == 10) return 1;                 /* /8 */
+    if(a == 172 && b >= 16 && b <= 31) return 1;                /* RFC1918 */
+    if(a == 192 && b == 168) return 1;
+    if(a == 169 && b == 254) return 1;                          /* link-local/metadata */
+    if(a == 100 && b >= 64 && b <= 127) return 1;               /* CGNAT */
+    if(a == 192 && b == 0) return 1;                            /* 192.0.0.0/24 */
+    if(a == 198 && (b == 18 || b == 19)) return 1;              /* benchmarking */
+    if(a >= 224) return 1;                                      /* multicast+reserved */
+    return 0;
+}
+
 /* ---- address encode/decode: atyp(1) addr port(2), SOCKS style ---- */
 static int addr_encode_sockaddr(const struct sockaddr *sa, uint8_t *out, size_t cap){
     if(sa->sa_family == AF_INET){
@@ -148,10 +233,12 @@ static int addr_encode_sockaddr(const struct sockaddr *sa, uint8_t *out, size_t 
     }
     return -1;
 }
-/* Returns consumed bytes or -1 (incomplete/bad). Fills sa if non-NULL
- * (domain names resolved synchronously; brief block, noted in README). */
-static int addr_decode(const uint8_t *p, size_t len, int socktype,
-                       struct sockaddr_storage *sa, socklen_t *sa_len){
+/* Parse alamat SOCKS tanpa DNS (getaddrinfo tidak boleh di thread
+ * epoll). Return consumed bytes, -1 incomplete, -2 bad.
+ * atyp 1/4: sa terisi. atyp 3: host/port terisi, sa tidak. */
+static int addr_parse(const uint8_t *p, size_t len,
+                      struct sockaddr_storage *sa, socklen_t *sa_len,
+                      char *host, size_t host_cap, uint16_t *port){
     if(len < 1) return -1;
     if(p[0] == 1){
         if(len < 7) return -1;
@@ -162,6 +249,7 @@ static int addr_decode(const uint8_t *p, size_t len, int socktype,
             memcpy(&in->sin_addr, p+1, 4); memcpy(&in->sin_port, p+5, 2);
             *sa_len = sizeof *in;
         }
+        if(port) *port = get16b(p+5);
         return 7;
     }
     if(p[0] == 4){
@@ -173,23 +261,19 @@ static int addr_decode(const uint8_t *p, size_t len, int socktype,
             memcpy(&in->sin6_addr, p+1, 16); memcpy(&in->sin6_port, p+17, 2);
             *sa_len = sizeof *in;
         }
+        if(port) *port = get16b(p+17);
         return 19;
     }
     if(p[0] == 3){
         if(len < 2) return -1;
         size_t dl = p[1];
+        if(dl == 0) return -2;
         if(len < 2 + dl + 2) return -1;
-        if(sa){
-            char host[256], port[8];
+        if(host){
+            if(dl + 1 > host_cap) return -2;
             memcpy(host, p+2, dl); host[dl] = 0;
-            snprintf(port, sizeof port, "%u", get16b(p+2+dl));
-            struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = socktype };
-            struct addrinfo *res = NULL;
-            if(getaddrinfo(host, port, &hints, &res) != 0 || !res) return -2;
-            memcpy(sa, res->ai_addr, res->ai_addrlen);
-            *sa_len = (socklen_t)res->ai_addrlen;
-            freeaddrinfo(res);
         }
+        if(port) *port = get16b(p+2+dl);
         return (int)(2 + dl + 2);
     }
     return -2;
@@ -253,6 +337,7 @@ static int kcp_output(const char *buf, int len, ikcpcb *kcp, void *user){
     send_wire(s->eng, s, HOP_PKT_KCP, (const uint8_t*)buf, (size_t)len);
     return 0;
 }
+static void reset_client_session(engine_t *e);
 static void send_frame(session_t *s, uint8_t ftype, uint32_t id,
                        const uint8_t *payload, size_t len){
     uint8_t hdr[7];
@@ -262,7 +347,9 @@ static void send_frame(session_t *s, uint8_t ftype, uint32_t id,
     if(!tmp) return;
     memcpy(tmp, hdr, 7);
     if(len) memcpy(tmp+7, payload, len);
-    ikcp_send(s->kcp, (const char*)tmp, (int)(7 + len));
+    if(ikcp_send(s->kcp, (const char*)tmp, (int)(7 + len)) < 0)
+        logf_(s->eng, "ikcp_send gagal (antrean penuh?) frame=%u id=%u",
+              ftype, id);
     free(tmp);
     ikcp_flush(s->kcp);
 }
@@ -279,6 +366,7 @@ static assoc_t *find_assoc(session_t *s, uint32_t id){
     return NULL;
 }
 static void refresh_stream_events(engine_t *e, stream_t *st){
+    if(st->fd < 0 || st->ev.dead) return; /* DNS pending / sudah ditutup */
     int ev = EPOLLRDHUP;
     if(!st->read_eof && !st->connecting && !st->paused) ev |= EPOLLIN;
     if(st->connecting || buf_avail(&st->out)) ev |= EPOLLOUT;
@@ -288,42 +376,61 @@ static void refresh_stream_events(engine_t *e, stream_t *st){
         st->events = ev;
     }
 }
+/* Tutup = lepas dari list + tutup fd sekarang, free memori ditunda
+ * ke akhir batch epoll (deferred free) supaya event sisa di batch
+ * yang sama tidak menyentuh memori bebas. */
 static void free_assoc(engine_t *e, session_t *s, assoc_t *a){
+    if(a->ev.dead) return;
+    a->ev.dead = 1; a->ev.gen++;
     assoc_t **pp = &s->assocs;
     while(*pp && *pp != a) pp = &(*pp)->next;
     if(*pp) *pp = a->next;
     if(a->ctrl) a->ctrl->assoc = NULL;
-    epoll_ctl(e->ep, EPOLL_CTL_DEL, a->fd, NULL);
-    close(a->fd); free(a);
+    if(a->fd >= 0){
+        epoll_ctl(e->ep, EPOLL_CTL_DEL, a->fd, NULL);
+        close(a->fd); a->fd = -1;
+    }
+    defer_free(e, a);
 }
 static void free_stream(engine_t *e, session_t *s, stream_t *st){
+    if(st->ev.dead) return;
+    st->ev.dead = 1; st->ev.gen++;
     stream_t **pp = &s->streams;
     while(*pp && *pp != st) pp = &(*pp)->next;
     if(*pp) *pp = st->next;
     if(st->assoc){ assoc_t *a = st->assoc; st->assoc = NULL; a->ctrl = NULL;
+                    if(!e->cfg->is_server && s->kcp)
+                        send_frame(s, FRAME_UDP_CLOSE, a->id, NULL, 0);
                     free_assoc(e, s, a); }
-    epoll_ctl(e->ep, EPOLL_CTL_DEL, st->fd, NULL);
-    close(st->fd);
+    if(st->fd >= 0){
+        epoll_ctl(e->ep, EPOLL_CTL_DEL, st->fd, NULL);
+        close(st->fd); st->fd = -1;
+    }
     if(st->addrs) freeaddrinfo(st->addrs);
-    free(st->hs.p); free(st->out.p); free(st);
+    free(st->hs.p); free(st->out.p);
+    defer_free(e, st);
 }
 static stream_t *new_stream(engine_t *e, session_t *s, int fd, uint32_t id){
     stream_t *st = calloc(1, sizeof *st);
     if(!st) return NULL;
     st->ev.kind = EV_STREAM; st->ev.obj = st;
     st->fd = fd; st->id = id; st->sess = s; st->state = 2;
-    set_nonblock(fd);
-    int one = 1; setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    st->gen = ++e->next_gen;
+    if(fd >= 0){
+        set_nonblock(fd);
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        st->events = EPOLLIN | EPOLLRDHUP;
+        ep_add(e, fd, &st->ev, st->events);
+    }
     st->next = s->streams; s->streams = st;
-    st->events = EPOLLIN | EPOLLRDHUP;
-    ep_add(e, fd, &st->ev, st->events);
     return st;
 }
 static assoc_t *new_assoc(engine_t *e, session_t *s, int fd, uint32_t id){
     assoc_t *a = calloc(1, sizeof *a);
     if(!a) return NULL;
     a->ev.kind = EV_ASSOC; a->ev.obj = a;
-    a->fd = fd; a->id = id; a->sess = s;
+    a->fd = fd; a->id = id; a->sess = s; a->last_seen_ms = now_ms();
     set_nonblock(fd);
     a->next = s->assocs; s->assocs = a;
     ep_add(e, fd, &a->ev, EPOLLIN);
@@ -334,54 +441,230 @@ static void close_stream_notify(engine_t *e, session_t *s, stream_t *st){
     free_stream(e, s, st);
 }
 
-/* server: OPEN frame -> connect target */
+
+/* ---- resolver async (server): getaddrinfo di worker thread ----
+ * Thread epoll tidak pernah memblokir DNS. Hasil balik lewat
+ * eventfd; request yang sesi/stream-nya sudah tutup dibuang.
+ * Server IPv4-only: hints AF_INET. Client tetap AF_UNSPEC untuk
+ * resolve host server (resolve_host). */
+#define DNS_QUEUE_MAX 64
+static void dns_req_free(dns_req_t *r){
+    if(r->res) freeaddrinfo(r->res);
+    free(r->data); free(r);
+}
+static void *dns_worker(void *arg){
+    engine_t *e = arg;
+    for(;;){
+        pthread_mutex_lock(&e->dns_mu);
+        while(!e->dns_queue && !e->dns_shutdown)
+            pthread_cond_wait(&e->dns_cond, &e->dns_mu);
+        if(e->dns_shutdown && !e->dns_queue){
+            pthread_mutex_unlock(&e->dns_mu);
+            return NULL;
+        }
+        dns_req_t *r = e->dns_queue;
+        e->dns_queue = r->next;
+        if(!e->dns_queue) e->dns_q_tail = NULL;
+        e->dns_q_len--;
+        r->next = NULL;
+        pthread_mutex_unlock(&e->dns_mu);
+
+        if(e->cfg->dns_delay_ms > 0){
+            struct timespec ts = { e->cfg->dns_delay_ms / 1000,
+                (long)(e->cfg->dns_delay_ms % 1000) * 1000000L };
+            nanosleep(&ts, NULL);
+        }
+        char port[8]; snprintf(port, sizeof port, "%u", r->port);
+        struct addrinfo hints = { .ai_family = AF_INET,
+            .ai_socktype = r->kind == 1 ? SOCK_STREAM : SOCK_DGRAM };
+        r->err = getaddrinfo(r->host, port, &hints, &r->res);
+        if(r->err == 0 && !r->res) r->err = EAI_NONAME;
+
+        pthread_mutex_lock(&e->dns_mu);
+        r->next = NULL;
+        if(e->dns_r_tail) e->dns_r_tail->next = r;
+        else e->dns_results = r;
+        e->dns_r_tail = r;
+        pthread_mutex_unlock(&e->dns_mu);
+        uint64_t one = 1;
+        ssize_t w = write(e->dns_event_fd, &one, sizeof one);
+        (void)w;
+    }
+}
+static int dns_start(engine_t *e){
+    pthread_mutex_init(&e->dns_mu, NULL);
+    pthread_cond_init(&e->dns_cond, NULL);
+    e->dns_event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if(e->dns_event_fd < 0) return -1;
+    e->dns_ev.kind = EV_DNS; e->dns_ev.obj = e;
+    ep_add(e, e->dns_event_fd, &e->dns_ev, EPOLLIN);
+    for(int i = 0; i < 4; i++){
+        if(pthread_create(&e->dns_threads[i], NULL, dns_worker, e) != 0)
+            return -1;
+        e->dns_started++;
+    }
+    return 0;
+}
+static void dns_stop(engine_t *e){
+    if(!e->dns_started && e->dns_event_fd <= 0) return;
+    pthread_mutex_lock(&e->dns_mu);
+    e->dns_shutdown = 1;
+    pthread_cond_broadcast(&e->dns_cond);
+    pthread_mutex_unlock(&e->dns_mu);
+    for(int i = 0; i < e->dns_started; i++)
+        pthread_join(e->dns_threads[i], NULL);
+    e->dns_started = 0;
+    while(e->dns_queue){ dns_req_t *n = e->dns_queue->next;
+                         dns_req_free(e->dns_queue); e->dns_queue = n; }
+    while(e->dns_results){ dns_req_t *n = e->dns_results->next;
+                           dns_req_free(e->dns_results);
+                           e->dns_results = n; }
+    if(e->dns_event_fd > 0) close(e->dns_event_fd);
+    e->dns_event_fd = -1;
+    pthread_mutex_destroy(&e->dns_mu);
+    pthread_cond_destroy(&e->dns_cond);
+}
+static int dns_submit(engine_t *e, dns_req_t *r){
+    r->deadline_ms = now_ms() + (uint64_t)e->cfg->dns_timeout_ms;
+    pthread_mutex_lock(&e->dns_mu);
+    if(e->dns_shutdown || e->dns_q_len >= DNS_QUEUE_MAX){
+        pthread_mutex_unlock(&e->dns_mu);
+        return -1;
+    }
+    r->next = NULL;
+    if(e->dns_q_tail) e->dns_q_tail->next = r;
+    else e->dns_queue = r;
+    e->dns_q_tail = r;
+    e->dns_q_len++;
+    pthread_cond_signal(&e->dns_cond);
+    pthread_mutex_unlock(&e->dns_mu);
+    return 0;
+}
+static stream_t *find_stream_gen(session_t *s, uint32_t id, uint64_t gen){
+    stream_t *st = find_stream(s, id);
+    return st && st->gen == gen && !st->ev.dead ? st : NULL;
+}
+/* Connect stream server ke alamat pertama yang tidak terblokir;
+ * sisanya disimpan untuk fallback async. Return 1 ok. */
+static int stream_connect_addrs(engine_t *e, session_t *s, stream_t *st,
+                                struct addrinfo *res){
+    for(struct addrinfo *ai = res; ai; ai = ai->ai_next){
+        if(dest_blocked(e, ai->ai_addr)) continue;
+        int fd = socket(ai->ai_family, SOCK_STREAM, 0);
+        if(fd < 0) continue;
+        set_nonblock(fd);
+        int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
+        if(rc == 0 || errno == EINPROGRESS){
+            st->fd = fd;
+            st->addrs = res; st->addr_cur = ai;
+            st->connecting = (rc != 0);
+            st->events = EPOLLRDHUP | EPOLLOUT;
+            int one = 1;
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+            ep_add(e, fd, &st->ev, st->events);
+            refresh_stream_events(e, st);
+            logf_(e, "stream %u open", st->id);
+            return 1;
+        }
+        close(fd);
+    }
+    (void)s;
+    return 0;
+}
+static void on_dns_results(engine_t *e){
+    uint64_t v;
+    while(read(e->dns_event_fd, &v, sizeof v) > 0) { }
+    for(;;){
+        pthread_mutex_lock(&e->dns_mu);
+        dns_req_t *r = e->dns_results;
+        if(r){
+            e->dns_results = r->next;
+            if(!e->dns_results) e->dns_r_tail = NULL;
+            r->next = NULL;
+        }
+        pthread_mutex_unlock(&e->dns_mu);
+        if(!r) return;
+        session_t *sess = find_session(e, r->sid);
+        int late = now_ms() > r->deadline_ms;
+        if(!sess || late || r->err != 0 || !r->res){
+            if(r->kind == 1 && sess){
+                stream_t *st = find_stream_gen(sess, r->id, r->stream_gen);
+                if(st) close_stream_notify(e, sess, st);
+            }
+            dns_req_free(r);
+            continue;
+        }
+        if(r->kind == 1){
+            stream_t *st = find_stream_gen(sess, r->id, r->stream_gen);
+            if(!st){ dns_req_free(r); continue; }
+            st->dns_pending = 0;
+            struct addrinfo *res = r->res; r->res = NULL;
+            if(!stream_connect_addrs(e, sess, st, res)){
+                freeaddrinfo(res);
+                close_stream_notify(e, sess, st);
+            }
+        } else {
+            /* UDP: kirim datagram yang ditahan ke hasil pertama
+             * yang tidak terblokir */
+            assoc_t *a = find_assoc(sess, r->id);
+            struct addrinfo *ai = r->res;
+            while(ai && dest_blocked(e, ai->ai_addr)) ai = ai->ai_next;
+            if(ai && !a && count_assocs(sess) <
+               e->cfg->max_udp_assocs_per_session){
+                int fd = socket(ai->ai_family, SOCK_DGRAM, 0);
+                if(fd >= 0){
+                    a = new_assoc(e, sess, fd, r->id);
+                    if(!a) close(fd);
+                }
+            }
+            if(a && ai)
+                sendto(a->fd, r->data, r->data_len, 0,
+                       ai->ai_addr, ai->ai_addrlen);
+        }
+        dns_req_free(r);
+    }
+}
+
+/* server: OPEN frame -> connect target (DNS async, cap, blokir
+ * alamat internal). */
 static void handle_open(engine_t *e, session_t *s, uint32_t id,
                         const uint8_t *payload, size_t len){
     if(find_stream(s, id)) return;
+    if(count_streams(s) >= e->cfg->max_streams_per_session){
+        logf_(e, "stream cap tercapai (%d)", e->cfg->max_streams_per_session);
+        send_frame(s, FRAME_CLOSE, id, NULL, 0); return;
+    }
     struct sockaddr_storage sa; socklen_t sl = 0;
-    int used = addr_decode(payload, len, SOCK_STREAM, &sa, &sl);
+    char host[256]; uint16_t port = 0;
+    int used = addr_parse(payload, len, &sa, &sl, host, sizeof host, &port);
     if(used < 0 || (size_t)used != len){
         send_frame(s, FRAME_CLOSE, id, NULL, 0); return;
     }
-    int fd = -1, rc = -1;
-    struct addrinfo *pending_addrs = NULL, *pending_cur = NULL;
     if(payload[0] == 3){
-        /* domain: coba semua hasil resolve (localhost bisa ::1 duluan) */
-        char host[256], port[8];
-        size_t dl = payload[1];
-        memcpy(host, payload + 2, dl); host[dl] = 0;
-        snprintf(port, sizeof port, "%u", get16b(payload + 2 + dl));
-        struct addrinfo hints = { .ai_family = AF_UNSPEC,
-                                  .ai_socktype = SOCK_STREAM };
-        struct addrinfo *res = NULL;
-        if(getaddrinfo(host, port, &hints, &res) == 0){
-            for(struct addrinfo *ai = res; ai; ai = ai->ai_next){
-                fd = socket(ai->ai_family, SOCK_STREAM, 0);
-                if(fd < 0) continue;
-                set_nonblock(fd);
-                rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
-                if(rc == 0 || errno == EINPROGRESS){
-                    /* tandai posisi untuk fallback async */
-                    pending_addrs = res; pending_cur = ai;
-                    break;
-                }
-                close(fd); fd = -1; rc = -1;
-            }
+        stream_t *st = new_stream(e, s, -1, id); /* placeholder DNS */
+        if(!st){ send_frame(s, FRAME_CLOSE, id, NULL, 0); return; }
+        st->dns_pending = 1;
+        dns_req_t *r = calloc(1, sizeof *r);
+        if(!r){ close_stream_notify(e, s, st); return; }
+        r->kind = 1; r->sid = s->sid; r->id = id; r->stream_gen = st->gen;
+        snprintf(r->host, sizeof r->host, "%s", host);
+        r->port = port;
+        if(dns_submit(e, r) != 0){
+            dns_req_free(r);
+            close_stream_notify(e, s, st);
         }
-        if(fd < 0){ if(res) freeaddrinfo(res);
-                    send_frame(s, FRAME_CLOSE, id, NULL, 0); return; }
-        pending_addrs = res;
-    } else {
-        fd = socket(sa.ss_family, SOCK_STREAM, 0);
-        if(fd < 0){ send_frame(s, FRAME_CLOSE, id, NULL, 0); return; }
-        set_nonblock(fd);
-        rc = connect(fd, (void*)&sa, sl);
+        return;
     }
+    if(dest_blocked(e, (void*)&sa)){
+        logf_(e, "stream %u tujuan internal ditolak", id);
+        send_frame(s, FRAME_CLOSE, id, NULL, 0); return;
+    }
+    int fd = socket(sa.ss_family, SOCK_STREAM, 0);
+    if(fd < 0){ send_frame(s, FRAME_CLOSE, id, NULL, 0); return; }
+    set_nonblock(fd);
+    int rc = connect(fd, (void*)&sa, sl);
     stream_t *st = new_stream(e, s, fd, id);
-    if(!st){ close(fd); if(pending_addrs) freeaddrinfo(pending_addrs);
-             send_frame(s, FRAME_CLOSE, id, NULL, 0); return; }
-    st->addrs = pending_addrs;
-    st->addr_cur = pending_cur;
+    if(!st){ close(fd); send_frame(s, FRAME_CLOSE, id, NULL, 0); return; }
     if(rc != 0 && errno == EINPROGRESS) st->connecting = 1;
     else if(rc != 0){ close_stream_notify(e, s, st); return; }
     refresh_stream_events(e, st);
@@ -399,6 +682,9 @@ static void handle_frame(engine_t *e, session_t *s, uint8_t ftype, uint32_t id,
         }
         buf_append(&st->out, payload, len);
         refresh_stream_events(e, st);
+    } else if(ftype == FRAME_UDP_CLOSE){
+        assoc_t *a = find_assoc(s, id);
+        if(a) free_assoc(e, s, a);
     } else if(ftype == FRAME_CLOSE){
         stream_t *st = find_stream(s, id);
         if(!st) return;
@@ -436,10 +722,30 @@ static void handle_udp_frame(engine_t *e, session_t *s,
     uint32_t id = get32(p);
     if(e->cfg->is_server){
         struct sockaddr_storage sa; socklen_t sl = 0;
-        int used = addr_decode(p + 4, len - 4, SOCK_DGRAM, &sa, &sl);
+        char host[256]; uint16_t port = 0;
+        int used = addr_parse(p + 4, len - 4, &sa, &sl,
+                              host, sizeof host, &port);
         if(used < 0 || 4 + (size_t)used > len) return;
+        if(p[4] == 3){
+            /* domain UDP: resolve async, datagram ditahan di request */
+            dns_req_t *r = calloc(1, sizeof *r);
+            if(!r) return;
+            r->kind = 2; r->sid = s->sid; r->id = id;
+            snprintf(r->host, sizeof r->host, "%s", host);
+            r->port = port;
+            r->data_len = len - 4 - (size_t)used;
+            r->data = malloc(r->data_len ? r->data_len : 1);
+            if(!r->data){ free(r); return; }
+            memcpy(r->data, p + 4 + used, r->data_len);
+            if(dns_submit(e, r) != 0) dns_req_free(r);
+            return;
+        }
+        if(dest_blocked(e, (void*)&sa)) return;
         assoc_t *a = find_assoc(s, id);
+        if(a) a->last_seen_ms = now_ms();
         if(!a){
+            if(count_assocs(s) >= e->cfg->max_udp_assocs_per_session)
+                return;
             int fd = socket(sa.ss_family, SOCK_DGRAM, 0);
             if(fd < 0) return;
             a = new_assoc(e, s, fd, id);
@@ -449,7 +755,7 @@ static void handle_udp_frame(engine_t *e, session_t *s,
     } else {
         assoc_t *a = find_assoc(s, id);
         if(!a || !a->have_app) return;
-        int used = addr_decode(p + 4, len - 4, SOCK_DGRAM, NULL, NULL);
+        int used = addr_parse(p + 4, len - 4, NULL, NULL, NULL, 0, NULL);
         if(used < 0 || 4 + (size_t)used > len) return;
         uint8_t out[HOP_MAX_DATAGRAM + 64];
         out[0] = out[1] = out[2] = 0; /* RSV + FRAG */
@@ -462,28 +768,34 @@ static void handle_udp_frame(engine_t *e, session_t *s,
     }
 }
 static void on_assoc_readable(engine_t *e, assoc_t *a){
-    uint8_t buf[HOP_MAX_DATAGRAM];
-    struct sockaddr_storage src; socklen_t sl = sizeof src;
-    ssize_t n = udp_recv(a->fd, buf, sizeof buf, &src, &sl);
-    if(n < 0) return;
-    session_t *s = a->sess;
-    if(e->cfg->is_server){
-        uint8_t frame[HOP_MAX_DATAGRAM + 32];
-        put32(frame, a->id);
-        int alen = addr_encode_sockaddr((void*)&src, frame + 4, 32);
-        if(alen < 0) return;
-        memcpy(frame + 4 + alen, buf, (size_t)n);
-        send_wire(e, s, HOP_PKT_UDP, frame, 4 + (size_t)alen + (size_t)n);
-    } else {
-        if(n < 4 || buf[2] != 0) return; /* FRAG unsupported */
-        if(buf[3] == 4) return; /* UDP IPv6: drop lokal, VPS IPv4-only */
-        int used = addr_decode(buf + 3, (size_t)n - 3, SOCK_DGRAM, NULL, NULL);
-        if(used < 0 || 3 + (size_t)used > (size_t)n) return;
-        memcpy(&a->app, &src, sl); a->app_len = sl; a->have_app = 1;
-        uint8_t frame[HOP_MAX_DATAGRAM + 32];
-        put32(frame, a->id);
-        memcpy(frame + 4, buf + 3, (size_t)n - 3);
-        send_wire(e, s, HOP_PKT_UDP, frame, 4 + (size_t)n - 3);
+    for(int iter = 0; iter < 64 && !a->ev.dead; iter++){
+        uint8_t buf[HOP_MAX_DATAGRAM];
+        struct sockaddr_storage src; socklen_t sl = sizeof src;
+        ssize_t n = udp_recv(a->fd, buf, sizeof buf, &src, &sl);
+        if(n < 0) return; /* EAGAIN: selesai drain */
+        session_t *s = a->sess;
+        a->last_seen_ms = now_ms();
+        if(e->cfg->is_server){
+            if(dest_blocked(e, (void*)&src)) continue;
+            uint8_t frame[HOP_MAX_DATAGRAM + 32];
+            put32(frame, a->id);
+            int alen = addr_encode_sockaddr((void*)&src, frame + 4, 32);
+            if(alen < 0) continue;
+            if(4 + (size_t)alen + (size_t)n > sizeof frame) continue;
+            memcpy(frame + 4 + alen, buf, (size_t)n);
+            send_wire(e, s, HOP_PKT_UDP, frame, 4 + (size_t)alen + (size_t)n);
+        } else {
+            if(n < 4 || buf[2] != 0) continue; /* FRAG unsupported */
+            if(buf[3] == 4) continue; /* UDP IPv6: drop lokal */
+            int used = addr_parse(buf + 3, (size_t)n - 3,
+                                  NULL, NULL, NULL, 0, NULL);
+            if(used < 0 || 3 + (size_t)used > (size_t)n) continue;
+            memcpy(&a->app, &src, sl); a->app_len = sl; a->have_app = 1;
+            uint8_t frame[HOP_MAX_DATAGRAM + 32];
+            put32(frame, a->id);
+            memcpy(frame + 4, buf + 3, (size_t)n - 3);
+            send_wire(e, s, HOP_PKT_UDP, frame, 4 + (size_t)n - 3);
+        }
     }
 }
 
@@ -492,26 +804,42 @@ static session_t *new_session(engine_t *e, uint64_t sid){
     session_t *s = calloc(1, sizeof *s);
     if(!s) return NULL;
     s->sid = sid; s->eng = e; s->last_seen_ms = now_ms();
+    s->ev.kind = EV_UDP; s->ev.obj = s;
+    if(e->cfg->is_server){
+        /* seq s->c mulai dari waktu: sesudah restart server counter
+         * selalu di atas replay window client lama (tanpa byte
+         * tambahan di wire). send_wire pre-increment. */
+        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+        uint64_t unix_ms = (uint64_t)ts.tv_sec * 1000 +
+                           (uint64_t)ts.tv_nsec / 1000000;
+        s->seq_out = unix_ms << 16;
+    }
     uint32_t conv = (uint32_t)(sid ^ (sid >> 32));
     s->kcp = ikcp_create(conv, s);
     if(!s->kcp){ free(s); return NULL; }
     s->kcp->output = kcp_output;
-    ikcp_setmtu(s->kcp, e->cfg->kcp_mtu);
-    ikcp_wndsize(s->kcp, e->cfg->kcp_sndwnd, e->cfg->kcp_rcvwnd);
-    ikcp_nodelay(s->kcp, e->cfg->kcp_nodelay, e->cfg->kcp_interval,
-                 e->cfg->kcp_resend, e->cfg->kcp_nc);
+    if(ikcp_setmtu(s->kcp, e->cfg->kcp_mtu) != 0 ||
+       ikcp_wndsize(s->kcp, e->cfg->kcp_sndwnd, e->cfg->kcp_rcvwnd) != 0 ||
+       ikcp_nodelay(s->kcp, e->cfg->kcp_nodelay, e->cfg->kcp_interval,
+                    e->cfg->kcp_resend, e->cfg->kcp_nc) != 0){
+        ikcp_release(s->kcp); free(s); return NULL;
+    }
     s->next = e->sessions; e->sessions = s;
     logf_(e, "session %016llx new", (unsigned long long)sid);
     return s;
 }
 static void free_session(engine_t *e, session_t *s){
+    if(s->ev.dead) return;
+    s->ev.dead = 1; s->ev.gen++;
     session_t **pp = &e->sessions;
     while(*pp && *pp != s) pp = &(*pp)->next;
     if(*pp) *pp = s->next;
+    if(e->client_sess == s) e->client_sess = NULL;
     while(s->streams) free_stream(e, s, s->streams);
     while(s->assocs) free_assoc(e, s, s->assocs);
-    ikcp_release(s->kcp);
-    free(s->kcp_in.p); free(s);
+    ikcp_release(s->kcp); s->kcp = NULL;
+    free(s->kcp_in.p);
+    defer_free(e, s);
 }
 static session_t *find_session(engine_t *e, uint64_t sid){
     for(session_t *s = e->sessions; s; s = s->next)
@@ -519,11 +847,11 @@ static session_t *find_session(engine_t *e, uint64_t sid){
     return NULL;
 }
 
-static void on_udp_readable(engine_t *e, udpsock_t *us){
+static int on_udp_packet(engine_t *e, udpsock_t *us){
     uint8_t pkt[HOP_MAX_DATAGRAM], plain[HOP_MAX_DATAGRAM];
     struct sockaddr_storage src; socklen_t sl = sizeof src;
     ssize_t n = udp_recv(us->fd, pkt, sizeof pkt, &src, &sl);
-    if(n < 0) return;
+    if(n < 0) return 0; /* EAGAIN: drain selesai */
     uint64_t sid, seq; uint8_t type;
     const uint8_t *payload; size_t plen;
     if(hop_open(&e->wire, !e->cfg->is_server, pkt, (size_t)n,
@@ -536,21 +864,38 @@ static void on_udp_readable(engine_t *e, udpsock_t *us){
             e->auth_fail_log_ms = t;
             logf_(e, "auth fail total=%lu (silent drop)", e->auth_fail);
         }
-        return;
+        return 1;
     }
+    if(type < HOP_PKT_KCP || type > HOP_PKT_PONG) return 1;
     session_t *s;
     if(e->cfg->is_server){
         s = find_session(e, sid);
-        if(!s) s = new_session(e, sid);
-        if(!s) return;
+        if(!s){
+            if(count_sessions(e) >= e->cfg->max_sessions){
+                logf_(e, "session cap tercapai (%d)",
+                      e->cfg->max_sessions);
+                return 1;
+            }
+            s = new_session(e, sid);
+        }
+        if(!s) return 1;
     } else {
         s = e->client_sess;
-        if(sid != s->sid) return;
+        if(!s || sid != s->sid) return 1;
     }
+    if(!e->cfg->is_server && s->replay.started &&
+       seq > s->replay.highest + 1000000)
+        reset_client_session(e);
     if(!hop_replay_check(&s->replay, seq)){
-        logf_(e, "replay drop seq=%llu", (unsigned long long)seq);
-        return;
+        e->replay_drop++;
+        uint64_t t = now_ms();
+        if(t - e->replay_log_ms > 60000){
+            e->replay_log_ms = t;
+            logf_(e, "replay drop total=%lu", e->replay_drop);
+        }
+        return 1;
     }
+    e->last_rx_ms = now_ms();
     /* only now may the peer address move (hop / NAT rebinding) */
     if(e->cfg->is_server){
         memcpy(&s->peer, &src, sl); s->peer_len = sl; s->have_peer = 1;
@@ -571,8 +916,13 @@ static void on_udp_readable(engine_t *e, udpsock_t *us){
         logf_(e, "pong %zu bytes", plen);
         break;
     default:
-        break; /* unknown type: drop */
+        break;
     }
+    return 1;
+}
+static void on_udp_readable(engine_t *e, udpsock_t *us){
+    for(int i = 0; i < 64 && !us->ev.dead; i++)
+        if(!on_udp_packet(e, us)) break;
 }
 
 /* ---- client SOCKS5 ---- */
@@ -604,7 +954,8 @@ static void socks_process(engine_t *e, stream_t *st){
             if(avail < 4) return;
             if(p[0] != 5){ free_stream(e, s, st); return; }
             uint8_t cmd = p[1];
-            int used = addr_decode(p + 3, avail - 3, SOCK_STREAM, NULL, NULL);
+            int used = addr_parse(p + 3, avail - 3, NULL, NULL,
+                                  NULL, 0, NULL);
             if(used == -1) return;               /* incomplete */
             if(used < 0){ socks_reply(st, 8, NULL); st->want_close = 1;
                           st->read_eof = 1; refresh_stream_events(e, st); return; }
@@ -617,12 +968,20 @@ static void socks_process(engine_t *e, stream_t *st){
                 socks_reply(st, 4, NULL);
                 st->want_close = 1; st->read_eof = 1;
                 logf_(e, "socks connect ipv6 ditolak (fallback ipv4)");
+            } else if(cmd == 1 &&
+                      count_streams(s) > e->cfg->max_streams_per_session){
+                socks_reply(st, 1, NULL);
+                st->want_close = 1; st->read_eof = 1;
             } else if(cmd == 1){                 /* CONNECT */
                 st->id = ++e->next_stream_id;
                 send_frame(s, FRAME_OPEN, st->id, addr, (size_t)used);
                 socks_reply(st, 0, NULL);
                 st->state = 2;
                 logf_(e, "socks connect stream %u", st->id);
+            } else if(cmd == 3 &&
+                      count_assocs(s) >= e->cfg->max_udp_assocs_per_session){
+                socks_reply(st, 1, NULL);
+                st->want_close = 1; st->read_eof = 1;
             } else if(cmd == 3){                 /* UDP ASSOCIATE */
                 struct sockaddr_storage ba; socklen_t bl = 0;
                 if(resolve_host(e->cfg->listen_host, 0, SOCK_DGRAM, 1,
@@ -662,6 +1021,13 @@ static void socks_process(engine_t *e, stream_t *st){
 static void on_stream_writable(engine_t *e, stream_t *st);
 static void on_stream_readable(engine_t *e, stream_t *st){
     if(st->connecting){ on_stream_writable(e, st); return; }
+    /* backpressure sebelum recv: jangan tarik data dari socket kalau
+     * antrean KCP sudah dalam; epoll level-trigger + tick akan
+     * membuka lagi saat waitsnd turun. */
+    if(st->state == 2 && ikcp_waitsnd(st->sess->kcp) > KCP_PAUSE_WAITSND){
+        if(!st->paused){ st->paused = 1; refresh_stream_events(e, st); }
+        return;
+    }
     uint8_t buf[32768];
     ssize_t n = recv(st->fd, buf, sizeof buf, 0);
     session_t *s = st->sess;
@@ -678,6 +1044,9 @@ static void on_stream_readable(engine_t *e, stream_t *st){
         return;
     }
     if(!e->cfg->is_server && st->state < 2){
+        if(buf_avail(&st->hs) + (size_t)n > 1024){
+            free_stream(e, s, st); return; /* greeting tak selesai */
+        }
         buf_append(&st->hs, buf, (size_t)n);
         socks_process(e, st);
         return;
@@ -739,6 +1108,11 @@ static void on_listener(engine_t *e){
     for(;;){
         int fd = accept(e->listener_fd, NULL, NULL);
         if(fd < 0) return;
+        if(!e->client_sess ||
+           count_streams(e->client_sess) >
+               e->cfg->max_streams_per_session){
+            close(fd); continue;
+        }
         stream_t *st = new_stream(e, e->client_sess, fd, 0);
         if(!st){ close(fd); continue; }
         st->state = 0;
@@ -762,17 +1136,20 @@ static udpsock_t *new_udp_sock(engine_t *e, int family){
     return us;
 }
 static void schedule_hop(engine_t *e){
-    e->next_hop_ms = now_ms() + hop_random_range(
-        (uint32_t)e->cfg->hop_ms_min, (uint32_t)e->cfg->hop_ms_max);
-    e->hop_quota = (long)hop_random_range(
-        (uint32_t)e->cfg->hop_bytes_min, (uint32_t)e->cfg->hop_bytes_max);
+    e->next_hop_ms = now_ms() + rand_range_or(
+        (uint32_t)e->cfg->hop_ms_min, (uint32_t)e->cfg->hop_ms_max,
+        (uint32_t)e->cfg->hop_ms_min);
+    e->hop_quota = (long)rand_range_or(
+        (uint32_t)e->cfg->hop_bytes_min, (uint32_t)e->cfg->hop_bytes_max,
+        (uint32_t)e->cfg->hop_bytes_min);
     e->bytes_since_hop = 0;
 }
 static void do_hop(engine_t *e){
     int port = e->dest_port;
     for(int i = 0; i < 16 && port == e->dest_port; i++)
-        port = (int)hop_random_range((uint32_t)e->cfg->port_lo,
-                                     (uint32_t)e->cfg->port_hi);
+        port = (int)rand_range_or((uint32_t)e->cfg->port_lo,
+                                  (uint32_t)e->cfg->port_hi,
+                                  (uint32_t)e->dest_port);
     e->dest_port = port;
     set_port(&e->server_addr, port);
     if(e->cfg->rebind_local){
@@ -788,6 +1165,83 @@ static void do_hop(engine_t *e){
     for(int i = 7; i >= 0; i--){ ts[i] = (uint8_t)t; t >>= 8; }
     send_wire(e, e->client_sess, HOP_PKT_PING, ts, sizeof ts);
     logf_(e, "hop -> port %d", port);
+}
+/* Dead-peer recovery (client): server restart / sesi server hilang
+ * membuat KCP lama tidak bisa lanjut (conv + sn state beda). Rotasi
+ * ke Session ID baru dari CSPRNG, reset replay + KCP, tutup stream
+ * lama (aplikasi reconnect), listener SOCKS tetap hidup. */
+/* Server restart terdeteksi dari lonjakan seq s->c (basis waktu):
+ * reset KCP+replay lokal, Session ID tetap (tidak makan slot sesi
+ * baru di server), stream lama ditutup. */
+static void reset_client_session(engine_t *e){
+    session_t *s = e->client_sess;
+    if(!s) return;
+    while(s->streams) free_stream(e, s, s->streams);
+    while(s->assocs) free_assoc(e, s, s->assocs);
+    ikcp_release(s->kcp);
+    uint32_t conv = (uint32_t)(s->sid ^ (s->sid >> 32));
+    s->kcp = ikcp_create(conv, s);
+    if(s->kcp){
+        s->kcp->output = kcp_output;
+        ikcp_setmtu(s->kcp, e->cfg->kcp_mtu);
+        ikcp_wndsize(s->kcp, e->cfg->kcp_sndwnd, e->cfg->kcp_rcvwnd);
+        ikcp_nodelay(s->kcp, e->cfg->kcp_nodelay, e->cfg->kcp_interval,
+                     e->cfg->kcp_resend, e->cfg->kcp_nc);
+    }
+    s->kcp_in.off = s->kcp_in.len = 0;
+    memset(&s->replay, 0, sizeof s->replay);
+    logf_(e, "sesi direset (server restart terdeteksi)");
+}
+static void rotate_client_session(engine_t *e){
+    uint64_t sid = 0;
+    if(hop_random_u64(&sid) != 0 || !sid){
+        logf_(e, "rotasi sesi gagal: CSPRNG");
+        e->last_rx_ms = now_ms(); /* coba lagi periode berikutnya */
+        return;
+    }
+    session_t *old = e->client_sess;
+    uint64_t seq_out = old ? old->seq_out : 0;
+    if(old) free_session(e, old);
+    e->client_sess = new_session(e, sid);
+    if(!e->client_sess){ e->last_rx_ms = now_ms(); return; }
+    e->client_sess->seq_out = seq_out;
+    e->last_rx_ms = now_ms();
+    uint8_t ts[8] = {0};
+    send_wire(e, e->client_sess, HOP_PKT_PING, ts, sizeof ts);
+    logf_(e, "sesi dirotasi (dead peer) sid=%016llx",
+          (unsigned long long)sid);
+}
+/* Timeout epoll dinamis: deadline terdekat dari KCP aktif
+ * (ikcp_check hanya bila ada antrean/ack), hop, keepalive,
+ * dead-peer, expiry socket lama, cleanup sesi. Idle total bisa
+ * tidur sampai 1000 ms, bukan polling 5 ms. */
+static int epoll_timeout_ms(engine_t *e){
+    uint64_t t = now_ms();
+    uint64_t best = t + 1000;
+    for(session_t *s = e->sessions; s; s = s->next){
+        if(s->kcp && (ikcp_waitsnd(s->kcp) > 0 || s->kcp->ackcount > 0)){
+            IUINT32 next = ikcp_check(s->kcp, (IUINT32)t);
+            int32_t delta = (int32_t)(next - (IUINT32)t);
+            uint64_t when = delta <= 0 ? t : t + (uint64_t)delta;
+            if(when < best) best = when;
+        }
+        if(e->cfg->is_server && e->cfg->session_timeout_s > 0){
+            uint64_t when = s->last_seen_ms +
+                (uint64_t)e->cfg->session_timeout_s * 1000;
+            if(when < best) best = when;
+        }
+    }
+    if(!e->cfg->is_server){
+        if(e->next_hop_ms < best) best = e->next_hop_ms;
+        if(e->next_keepalive_ms < best) best = e->next_keepalive_ms;
+        uint64_t dead = e->last_rx_ms + (uint64_t)e->cfg->dead_peer_ms;
+        if(dead < best) best = dead;
+        for(udpsock_t *us = e->socks; us; us = us->next)
+            if(us->expiry_ms && us->expiry_ms < best) best = us->expiry_ms;
+    }
+    if(best <= t) return 0;
+    uint64_t d = best - t;
+    return d > 1000 ? 1000 : (int)d;
 }
 static void tick(engine_t *e){
     uint64_t t = now_ms();
@@ -805,7 +1259,20 @@ static void tick(engine_t *e){
             }
         }
     }
+    for(session_t *s = e->sessions; s; s = s->next){
+        assoc_t *a = s->assocs;
+        while(a){
+            assoc_t *next = a->next;
+            if(t - a->last_seen_ms > 120000 && !a->ctrl)
+                free_assoc(e, s, a);
+            a = next;
+        }
+    }
     if(!e->cfg->is_server){
+        if(e->client_sess && t - e->last_rx_ms >=
+               (uint64_t)e->cfg->dead_peer_ms &&
+           e->last_tx_ms > e->last_rx_ms)
+            rotate_client_session(e);
         if(t >= e->next_hop_ms || e->bytes_since_hop >= e->hop_quota)
             do_hop(e);
         if(t >= e->next_keepalive_ms){
@@ -814,9 +1281,10 @@ static void tick(engine_t *e){
                 for(int i = 7; i >= 0; i--){ ts[i] = (uint8_t)v; v >>= 8; }
                 send_wire(e, e->client_sess, HOP_PKT_PING, ts, sizeof ts);
             }
-            e->next_keepalive_ms = t + hop_random_range(
+            e->next_keepalive_ms = t + rand_range_or(
                 (uint32_t)e->cfg->keepalive_ms_min,
-                (uint32_t)e->cfg->keepalive_ms_max);
+                (uint32_t)e->cfg->keepalive_ms_max,
+                (uint32_t)e->cfg->keepalive_ms_min);
         }
         /* expire old local sockets */
         udpsock_t **pp = &e->socks;
@@ -824,8 +1292,10 @@ static void tick(engine_t *e){
             udpsock_t *us = *pp;
             if(us->expiry_ms && t >= us->expiry_ms && us != e->cur_sock){
                 *pp = us->next;
+                us->ev.dead = 1; us->ev.gen++;
                 epoll_ctl(e->ep, EPOLL_CTL_DEL, us->fd, NULL);
-                close(us->fd); free(us);
+                close(us->fd); us->fd = -1;
+                defer_free(e, us);
             } else pp = &us->next;
         }
     } else {
@@ -847,8 +1317,13 @@ static void tick(engine_t *e){
 /* ---- run ---- */
 int hop_run(const hop_config *cfg){
     if(!cfg->have_psk){ fprintf(stderr, "psk belum diset (64 hex)\n"); return 2; }
-    if(cfg->wire.mtu < 256 || cfg->wire.mtu > HOP_MAX_DATAGRAM){
-        fprintf(stderr, "mtu harus 256..%d\n", HOP_MAX_DATAGRAM); return 2;
+    if(cfg->wire.mtu < 256 || cfg->wire.mtu > 1280){
+        fprintf(stderr, "mtu harus 256..1280\n"); return 2;
+    }
+    if(cfg->kcp_mtu < 128 || cfg->max_sessions < 1 ||
+       cfg->max_streams_per_session < 1 ||
+       cfg->max_udp_assocs_per_session < 1){
+        fprintf(stderr, "config batas tidak valid\n"); return 2;
     }
     if(cfg->kcp_mtu + (int)HOP_OVERHEAD + (int)cfg->wire.prefix_len > cfg->wire.mtu){
         fprintf(stderr, "kcp_mtu + overhead > mtu\n"); return 2;
@@ -858,7 +1333,11 @@ int hop_run(const hop_config *cfg){
     hop_wire_init(&e.wire, cfg->psk);
     e.ep = epoll_create1(0);
     if(e.ep < 0){ perror("epoll_create1"); return 1; }
-    g_stop = 0;
+    e.dns_event_fd = -1; e.listener_fd = -1;
+    e.last_rx_ms = now_ms();
+    /* g_stop TIDAK direset di sini: stop yang diminta sebelum
+     * thread masuk hop_run harus tetap berlaku. JNI memanggil
+     * hop_clear_stop() sebelum membuat thread. */
     signal(SIGINT, on_signal); signal(SIGTERM, on_signal);
     signal(SIGPIPE, SIG_IGN);
 
@@ -874,13 +1353,18 @@ int hop_run(const hop_config *cfg){
         setsockopt(us->fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
         if(bind(us->fd, (void*)&sa, sl) != 0){ perror("bind udp"); return 1; }
         e.cur_sock = us;
+        if(dns_start(&e) != 0){
+            fprintf(stderr, "resolver worker gagal start\n");
+            close(us->fd); free(us); close(e.ep); return 1;
+        }
         fprintf(stderr, "[hop] server udp %s:%d hop-range %d-%d mtu %d\n",
                 cfg->listen_host, cfg->listen_port,
                 cfg->port_lo, cfg->port_hi, cfg->wire.mtu);
     } else {
         if(!cfg->server_host[0]){ fprintf(stderr, "server belum diset\n"); return 2; }
-        e.dest_port = (int)hop_random_range((uint32_t)cfg->port_lo,
-                                            (uint32_t)cfg->port_hi);
+        e.dest_port = (int)rand_range_or((uint32_t)cfg->port_lo,
+                                         (uint32_t)cfg->port_hi,
+                                         (uint32_t)cfg->port_lo);
         if(resolve_host(cfg->server_host, e.dest_port, SOCK_DGRAM, 0,
                         &e.server_addr, &e.server_len) != 0){
             fprintf(stderr, "resolve server gagal: %s\n", cfg->server_host);
@@ -889,8 +1373,11 @@ int hop_run(const hop_config *cfg){
         udpsock_t *us = new_udp_sock(&e, e.server_addr.ss_family);
         if(!us){ perror("socket"); return 1; }
         e.cur_sock = us;
-        uint64_t sid = hop_random_u64();
-        if(!sid) sid = 1;
+        uint64_t sid = 0;
+        if(hop_random_u64(&sid) != 0 || !sid){
+            fprintf(stderr, "CSPRNG gagal buat session id\n");
+            close(us->fd); free(us); close(e.ep); return 1;
+        }
         e.client_sess = new_session(&e, sid);
         if(!e.client_sess) return 1;
         /* SOCKS5 listener */
@@ -909,8 +1396,9 @@ int hop_run(const hop_config *cfg){
         ep_add(&e, e.listener_fd, &e.listener_ev, EPOLLIN);
         schedule_hop(&e);
         e.last_tx_ms = now_ms();
-        e.next_keepalive_ms = e.last_tx_ms + hop_random_range(
-            (uint32_t)cfg->keepalive_ms_min, (uint32_t)cfg->keepalive_ms_max);
+        e.next_keepalive_ms = e.last_tx_ms + rand_range_or(
+            (uint32_t)cfg->keepalive_ms_min, (uint32_t)cfg->keepalive_ms_max,
+            (uint32_t)cfg->keepalive_ms_min);
         /* hello ping so server learns the session immediately */
         uint8_t ts[8] = {0};
         send_wire(&e, e.client_sess, HOP_PKT_PING, ts, sizeof ts);
@@ -921,38 +1409,38 @@ int hop_run(const hop_config *cfg){
 
     struct epoll_event events[128];
     while(!g_stop){
-        int n = epoll_wait(e.ep, events, 128, 5);
+        int n = epoll_wait(e.ep, events, 128, epoll_timeout_ms(&e));
         for(int i = 0; i < n; i++){
             ev_t *ev = events[i].data.ptr;
             uint32_t re = events[i].events;
+            if(ev->dead) continue; /* ditutup di batch ini: lewati */
             switch(ev->kind){
             case EV_LISTENER: on_listener(&e); break;
+            case EV_DNS: on_dns_results(&e); break;
             case EV_UDP: on_udp_readable(&e, ev->obj); break;
             case EV_ASSOC: on_assoc_readable(&e, ev->obj); break;
             case EV_STREAM: {
                 stream_t *st = ev->obj;
                 if(re & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR))
                     on_stream_readable(&e, st);
-                /* st may be freed; writable handled next loop via level
-                 * trigger if it survived -- check membership cheaply */
-                if(re & EPOLLOUT){
-                    int alive = 0;
-                    for(session_t *s = e.sessions; s && !alive; s = s->next)
-                        for(stream_t *x = s->streams; x; x = x->next)
-                            if(x == st){ alive = 1; break; }
-                    if(alive) on_stream_writable(&e, st);
-                }
+                if(!st->ev.dead && (re & EPOLLOUT))
+                    on_stream_writable(&e, st);
                 break;
             }
             }
         }
+        flush_graveyard(&e);
         tick(&e);
+        flush_graveyard(&e);
     }
     fprintf(stderr, "[hop] stop auth_fail=%lu\n", e.auth_fail);
+    dns_stop(&e);
     while(e.sessions) free_session(&e, e.sessions);
+    flush_graveyard(&e);
     while(e.socks){
         udpsock_t *us = e.socks; e.socks = us->next;
-        close(us->fd); free(us);
+        if(us->fd >= 0) close(us->fd);
+        free(us);
     }
     if(e.listener_fd > 0) close(e.listener_fd);
     close(e.ep);
