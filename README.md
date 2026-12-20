@@ -13,9 +13,9 @@ single-threaded epoll, dependency cuma dua single-file yang di-vendor.
   BLAKE2b keyed dari PSK statis 32 byte. Tidak ada magic bytes / version
   byte polos. Mode `whitened` (default, ciphertext murni) atau
   `mimic_prefix` (prefix pendek configurable, ikut terikat sebagai AD).
-- **Padding**: acak configurable (`pad = 0-64`), paket kecil di-padding
-  kontinu di sekitar bucket 192/256/384/512/640 (+0..63 acak) biar
-  distribusi ukuran tidak monoton dan tidak jatuh ke 5 nilai diskret.
+- **Padding**: acak configurable, default kecil (`pad = 0-16`,
+  `pad_buckets = false`) di client dan server supaya ACK/keepalive
+  tidak membengkak di jalur seluler.
 - **Anti-probing**: paket gagal AEAD / terlalu pendek = silent drop total,
   nol balasan, log counter rate-limited (1x/menit).
 - **Anti-replay**: sliding window 128-bit per sesi per arah.
@@ -23,7 +23,7 @@ single-threaded epoll, dependency cuma dua single-file yang di-vendor.
   src ip:port. Alamat client di server hanya pindah setelah paket lolos
   AEAD + anti-replay (aman dari hijack & NAT rebinding).
 - **TCP**: SOCKS5 CONNECT, multiplex stream_id 32-bit di atas KCP (ikcp,
-  nodelay configurable, MTU KCP 1000 di dalam datagram 1100).
+  nodelay configurable, MTU KCP 600 di dalam datagram 700, interval 50 ms, resend 0, congestion control aktif, window 32/64 agar retransmit tidak membanjiri jalur seluler).
 - **UDP**: SOCKS5 UDP ASSOCIATE, raw relay langsung di atas frame AEAD
   (tanpa KCP, tidak ada double retransmission buat game/VoIP/STUN).
 - **Port hopping**: client hop port tujuan acak non-sekuensial di
@@ -99,7 +99,7 @@ tidak ada eksekusi dari filesDir). Foreground service tipe
 VPS murni **IPv4-only** (tanpa rule nftables IPv6, tanpa outbound
 IPv6 server): TUN 10.0.0.2/32 route 0.0.0.0/0, DNS lewat TUN hanya
 8.8.8.8 + 1.1.1.1 (bukan DNS64 operator), MTU TUN/hev **1280** (minimum IPv6; 1200 membuat Android menolak alamat fd00::2)
-(datagram wire 1100; TCP dipecah KCP mtu 1000, raw UDP
+(datagram wire 700; TCP dipecah KCP mtu 600, raw UDP
 mendekati ukuran penuh bisa kepotong di engine). IPv6 ditangkap
 ::/0 ke TUN dummy fd00::2/128 supaya tidak bocor, lalu engine client
 menolak SOCKS5 tujuan IPv6 seketika (TCP host-unreachable, UDP drop
@@ -109,7 +109,7 @@ sendiri di-disallow dari VPN + socket tunnel di-`protect()`, jadi
 rebind port hopping bebas routing loop. Domain server di-resolve
 `getaddrinfo` `AF_UNSPEC` (socket ikut family hasil resolve), aman di
 seluler IPv6-only/NAT64. CI membangun client arm64 + JNI + libhoptun
-+ APK debug. Versi tampil di UI: 0.1.0-hop8. APK belum pernah dites
++ APK debug. Versi tampil di UI: 0.1.0-hop9. APK belum pernah dites
 di HP; CI hijau = bukti compile, bukan bukti VPN jalan.
 Panel log membedakan `SESSION_NEW` (sid dibuat lokal) dari
 `SESSION_OK ... balasan_valid_pertama` (paket AEAD valid pertama
@@ -130,7 +130,7 @@ drop_aead drop_sid drop_replay port_lokal port_tujuan`.
 - SOCKS CONNECT dibalas sukses optimistis sebelum target benar-benar
   terhubung; kalau target gagal, stream ditutup server.
 - Packet pacing/jitter burst belum ada; yang ada jitter keepalive +
-  hop. Padding bucket hanya untuk paket < 200 byte.
+  hop. Padding bucket mati secara default di hop9.
 - Satu PSK = semua client setara; belum ada akun/per-user. Batas
   sumber daya ada: `max_sessions` (64), `max_streams_per_session`
   (256), `max_udp_assocs_per_session` (64), cleanup sesi idle.
