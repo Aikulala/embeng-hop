@@ -29,10 +29,10 @@ if [ ! -f /etc/embeng-hop/server.conf ]; then
 psk = $PSK
 listen = 0.0.0.0:19443
 port_range = 20000-31999
-mtu = 1100
-kcp_mtu = 1000
-pad = 0-64
-pad_buckets = true
+mtu = 700
+kcp_mtu = 600
+pad = 0-16
+pad_buckets = false
 mode = whitened
 session_timeout = 180
 max_sessions = 64
