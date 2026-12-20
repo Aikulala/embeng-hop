@@ -109,7 +109,7 @@ sendiri di-disallow dari VPN + socket tunnel di-`protect()`, jadi
 rebind port hopping bebas routing loop. Domain server di-resolve
 `getaddrinfo` `AF_UNSPEC` (socket ikut family hasil resolve), aman di
 seluler IPv6-only/NAT64. CI membangun client arm64 + JNI + libhoptun
-+ APK debug. Versi tampil di UI: 0.1.0-hop6. APK belum pernah dites
++ APK debug. Versi tampil di UI: 0.1.0-hop7. APK belum pernah dites
 di HP; CI hijau = bukti compile, bukan bukti VPN jalan.
 
 ## Batasan jujur
