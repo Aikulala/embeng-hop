@@ -11,11 +11,11 @@ void hop_config_defaults(hop_config *c, int is_server){
     strcpy(c->listen_host, is_server ? "0.0.0.0" : "127.0.0.1");
     c->listen_port = is_server ? 19443 : 1080;
     c->port_lo = 20000; c->port_hi = 31999;
-    c->wire.mtu = 1100;
+    c->wire.mtu = 700;
     c->wire.pad_min = 0; c->wire.pad_max = 64; c->wire.pad_buckets = 1;
-    c->kcp_mtu = 1000;
-    c->kcp_nodelay = 1; c->kcp_interval = 10; c->kcp_resend = 2; c->kcp_nc = 1;
-    c->kcp_sndwnd = 256; c->kcp_rcvwnd = 256;
+    c->kcp_mtu = 600;
+    c->kcp_nodelay = 1; c->kcp_interval = 50; c->kcp_resend = 0; c->kcp_nc = 0;
+    c->kcp_sndwnd = 32; c->kcp_rcvwnd = 64;
     c->hop_ms_min = 15000; c->hop_ms_max = 45000;
     c->hop_bytes_min = 2L*1024*1024; c->hop_bytes_max = 8L*1024*1024;
     c->rebind_local = 1;

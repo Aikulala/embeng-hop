@@ -17,7 +17,7 @@ static void usage(const char *argv0){
 "  --socks host:port      client: SOCKS5 bind (default 127.0.0.1:1080)\n"
 "  --server host          client: host/IP server\n"
 "  --port-range lo-hi     rentang hop (default 20000-31999)\n"
-"  --mtu N                MTU datagram (default 1100)\n"
+"  --mtu N                MTU datagram (default 700)\n"
 "  --pad lo-hi            padding acak (default 0-64)\n"
 "  --mimic-prefix-hex hex prefix mimic (default: whitened, tanpa prefix)\n"
 "  --hop-ms lo-hi         interval hop (default 15000-45000)\n"
