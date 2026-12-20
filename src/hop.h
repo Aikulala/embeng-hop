@@ -71,5 +71,7 @@ void hop_request_stop(void);
 void hop_clear_stop(void); /* sebelum start engine baru (JNI) */
 /* Android VpnService.protect() hook, called on each new client UDP socket. */
 void hop_set_protect_cb(int (*cb)(int fd));
+/* Trace log hook (Android panel); tanpa PSK. */
+void hop_set_log_cb(void (*cb)(const char *line));
 
 #endif

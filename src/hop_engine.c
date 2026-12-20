@@ -48,6 +48,9 @@ struct stream {
     int state;          /* client: 0 greet 1 request 2 established 3 udp-ctrl */
     int connecting;     /* server target connect in progress */
     int read_eof, want_close, paused;
+    int peer_eof, close_sent, write_shutdown;
+    unsigned long long bytes_local_rx, bytes_local_tx, bytes_frame_rx;
+    const char *close_reason;
     int events;         /* currently registered epoll events */
     buf_t hs;           /* socks handshake bytes */
     struct addrinfo *addrs, *addr_cur; /* server domain fallback */
@@ -118,6 +121,8 @@ static void send_frame(session_t *s, uint8_t ftype, uint32_t id,
                        const uint8_t *payload, size_t len);
 static volatile sig_atomic_t g_stop;
 static int (*g_protect_cb)(int fd);
+static void (*g_log_cb)(const char *line);
+void hop_set_log_cb(void (*cb)(const char *line)){ g_log_cb = cb; }
 void hop_request_stop(void){ g_stop = 1; }
 void hop_clear_stop(void){ g_stop = 0; }
 void hop_set_protect_cb(int (*cb)(int fd)){ g_protect_cb = cb; }
@@ -127,16 +132,19 @@ static uint64_t now_ms(void){
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
 }
+static void emit_log(const char *fmt, va_list ap){
+    char line[512];
+    vsnprintf(line, sizeof line, fmt, ap);
+    fprintf(stderr, "[hop] %s\n", line);
+    fflush(stderr);
+    if(g_log_cb) g_log_cb(line);
+}
 static void logf_(engine_t *e, const char *fmt, ...){
     if(!e->cfg->verbose) return;
-    va_list ap; va_start(ap, fmt);
-    fprintf(stderr, "[hop] "); vfprintf(stderr, fmt, ap); fputc('\n', stderr);
-    va_end(ap);
+    va_list ap; va_start(ap, fmt); emit_log(fmt, ap); va_end(ap);
 }
 static void log_always(const char *fmt, ...){
-    va_list ap; va_start(ap, fmt);
-    fprintf(stderr, "[hop] "); vfprintf(stderr, fmt, ap); fputc('\n', stderr);
-    va_end(ap);
+    va_list ap; va_start(ap, fmt); emit_log(fmt, ap); va_end(ap);
 }
 static int buf_append(buf_t *b, const void *data, size_t len){
     if(b->off && b->off == b->len){ b->off = b->len = 0; }
@@ -372,7 +380,7 @@ static assoc_t *find_assoc(session_t *s, uint32_t id){
 }
 static void refresh_stream_events(engine_t *e, stream_t *st){
     if(st->fd < 0 || st->ev.dead) return; /* DNS pending / sudah ditutup */
-    int ev = EPOLLRDHUP;
+    int ev = st->read_eof ? 0 : EPOLLRDHUP;
     if(!st->read_eof && !st->connecting && !st->paused) ev |= EPOLLIN;
     if(st->connecting || buf_avail(&st->out)) ev |= EPOLLOUT;
     if(ev != st->events){
@@ -399,6 +407,11 @@ static void free_assoc(engine_t *e, session_t *s, assoc_t *a){
 }
 static void free_stream(engine_t *e, session_t *s, stream_t *st){
     if(st->ev.dead) return;
+    if(st->state == 2 && st->id)
+        log_always("CLOSE stream %u reason=%s local_rx=%llu local_tx=%llu frame_rx=%llu",
+                   st->id, st->close_reason ? st->close_reason : "free",
+                   st->bytes_local_rx, st->bytes_local_tx,
+                   st->bytes_frame_rx);
     st->ev.dead = 1; st->ev.gen++;
     stream_t **pp = &s->streams;
     while(*pp && *pp != st) pp = &(*pp)->next;
@@ -414,6 +427,27 @@ static void free_stream(engine_t *e, session_t *s, stream_t *st){
     if(st->addrs) freeaddrinfo(st->addrs);
     free(st->hs.p); free(st->out.p);
     defer_free(e, st);
+}
+/* Half-close benar: FRAME_CLOSE = peer tidak kirim DATA lagi,
+ * BUKAN perintah bunuh stream. Stream baru bebas kalau dua arah
+ * EOF dan buffer keluar habis; sebelumnya shutdown(WR) dari
+ * curl/hev membunuh jalur balasan -> Empty reply 0 byte. */
+static void maybe_close_stream(engine_t *e, session_t *s, stream_t *st){
+    if(st->ev.dead) return;
+    if(st->peer_eof && !buf_avail(&st->out) && st->fd >= 0 &&
+       !st->connecting && !st->write_shutdown){
+        shutdown(st->fd, SHUT_WR);
+        st->write_shutdown = 1;
+    }
+    if((st->want_close || (st->read_eof && st->peer_eof)) &&
+       !buf_avail(&st->out)){
+        if(!st->close_reason)
+            st->close_reason = st->want_close ? "want_close_drained"
+                                              : "both_eof";
+        free_stream(e, s, st);
+        return;
+    }
+    refresh_stream_events(e, st);
 }
 static stream_t *new_stream(engine_t *e, session_t *s, int fd, uint32_t id){
     stream_t *st = calloc(1, sizeof *st);
@@ -442,7 +476,9 @@ static assoc_t *new_assoc(engine_t *e, session_t *s, int fd, uint32_t id){
     return a;
 }
 static void close_stream_notify(engine_t *e, session_t *s, stream_t *st){
-    send_frame(s, FRAME_CLOSE, st->id, NULL, 0);
+    if(!st->close_reason) st->close_reason = "notify_peer";
+    if(!st->close_sent){ send_frame(s, FRAME_CLOSE, st->id, NULL, 0);
+                          st->close_sent = 1; }
     free_stream(e, s, st);
 }
 
@@ -568,7 +604,8 @@ static int stream_connect_addrs(engine_t *e, session_t *s, stream_t *st,
             setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
             ep_add(e, fd, &st->ev, st->events);
             refresh_stream_events(e, st);
-            logf_(e, "stream %u open", st->id);
+            log_always("CONNECT_START stream %u connecting=%d out_pending=%zu",
+                       st->id, st->connecting, buf_avail(&st->out));
             return 1;
         }
         close(fd);
@@ -607,6 +644,7 @@ static void on_dns_results(engine_t *e){
             stream_t *st = find_stream_gen(sess, r->id, r->stream_gen);
             if(!st){ dns_req_free(r); continue; }
             st->dns_pending = 0;
+            log_always("DNS_OK stream %u host=%s", st->id, r->host);
             struct addrinfo *res = r->res; r->res = NULL;
             if(!stream_connect_addrs(e, sess, st, res)){
                 log_always("stream %u connect gagal semua alamat host=%s",
@@ -652,6 +690,7 @@ static void handle_open(engine_t *e, session_t *s, uint32_t id,
         send_frame(s, FRAME_CLOSE, id, NULL, 0); return;
     }
     if(payload[0] == 3){
+        log_always("STREAM_OPEN stream %u host=%s port=%u", id, host, port);
         stream_t *st = new_stream(e, s, -1, id); /* placeholder DNS */
         if(!st){ send_frame(s, FRAME_CLOSE, id, NULL, 0); return; }
         st->dns_pending = 1;
@@ -682,7 +721,8 @@ static void handle_open(engine_t *e, session_t *s, uint32_t id,
         close_stream_notify(e, s, st); return;
     }
     refresh_stream_events(e, st);
-    logf_(e, "stream %u open", id);
+    log_always("STREAM_OPEN stream %u atyp=%u port=%u connecting=%d",
+               id, payload[0], port, st->connecting);
 }
 static void handle_frame(engine_t *e, session_t *s, uint8_t ftype, uint32_t id,
                          const uint8_t *payload, size_t len){
@@ -690,8 +730,10 @@ static void handle_frame(engine_t *e, session_t *s, uint8_t ftype, uint32_t id,
         if(e->cfg->is_server) handle_open(e, s, id, payload, len);
     } else if(ftype == FRAME_DATA){
         stream_t *st = find_stream(s, id);
-        if(!st) return;
+        if(!st){ log_always("DATA stream %u tidak dikenal len=%zu", id, len); return; }
+        st->bytes_frame_rx += len;
         if(buf_avail(&st->out) + len > MAX_STREAM_OUT){
+            st->close_reason = "out_overflow";
             close_stream_notify(e, s, st); return;
         }
         buf_append(&st->out, payload, len);
@@ -701,11 +743,11 @@ static void handle_frame(engine_t *e, session_t *s, uint8_t ftype, uint32_t id,
         if(a) free_assoc(e, s, a);
     } else if(ftype == FRAME_CLOSE){
         stream_t *st = find_stream(s, id);
-        if(st) log_always("stream %u ditutup peer", id);
         if(!st) return;
-        if(buf_avail(&st->out)){ st->want_close = 1; st->read_eof = 1;
-                                 refresh_stream_events(e, st); }
-        else free_stream(e, s, st);
+        log_always("PEER_CLOSE stream %u frame_rx=%llu out_pending=%zu",
+                   id, st->bytes_frame_rx, buf_avail(&st->out));
+        st->peer_eof = 1;
+        maybe_close_stream(e, s, st);
     }
 }
 static void drain_kcp(engine_t *e, session_t *s){
@@ -840,7 +882,8 @@ static session_t *new_session(engine_t *e, uint64_t sid){
         ikcp_release(s->kcp); free(s); return NULL;
     }
     s->next = e->sessions; e->sessions = s;
-    logf_(e, "session %016llx new", (unsigned long long)sid);
+    log_always("SESSION_OK sid=%016llx %s", (unsigned long long)sid,
+               e->cfg->is_server ? "server" : "client");
     return s;
 }
 static void free_session(engine_t *e, session_t *s){
@@ -877,7 +920,7 @@ static int on_udp_packet(engine_t *e, udpsock_t *us){
         uint64_t t = now_ms();
         if(t - e->auth_fail_log_ms > 60000){
             e->auth_fail_log_ms = t;
-            logf_(e, "auth fail total=%lu (silent drop)", e->auth_fail);
+            log_always("AUTH_FAIL total=%lu (silent drop)", e->auth_fail);
         }
         return 1;
     }
@@ -1034,7 +1077,7 @@ static void socks_process(engine_t *e, stream_t *st){
     }
 }
 static void on_stream_writable(engine_t *e, stream_t *st);
-static void on_stream_readable(engine_t *e, stream_t *st){
+static void on_stream_readable(engine_t *e, stream_t *st, uint32_t re){
     if(st->connecting){ on_stream_writable(e, st); return; }
     /* backpressure sebelum recv: jangan tarik data dari socket kalau
      * antrean KCP sudah dalam; epoll level-trigger + tick akan
@@ -1051,13 +1094,32 @@ static void on_stream_readable(engine_t *e, stream_t *st){
         n = 0;
     }
     if(n == 0){
+        if(st->state == 2 && (re & (EPOLLHUP | EPOLLERR))){
+            /* Tutup penuh (bukan half-close): peer lokal hilang. */
+            st->close_reason = "local_hup";
+            log_always("LOCAL_HUP stream %u local_rx=%llu frame_rx=%llu",
+                       st->id, st->bytes_local_rx, st->bytes_frame_rx);
+            close_stream_notify(e, s, st);
+            return;
+        }
         st->read_eof = 1;
-        if(st->state == 2) send_frame(s, FRAME_CLOSE, st->id, NULL, 0);
-        if(buf_avail(&st->out) && st->state != 3){
+        if(st->state == 2){
+            /* Half-close: beri tahu peer, tapi jalur balasan tetap
+             * hidup sampai PEER_CLOSE. Dulu di sini free_stream()
+             * langsung -> balasan hilang, curl Empty reply. */
+            log_always("LOCAL_EOF stream %u local_rx=%llu frame_rx=%llu",
+                       st->id, st->bytes_local_rx, st->bytes_frame_rx);
+            if(!st->close_sent){
+                send_frame(s, FRAME_CLOSE, st->id, NULL, 0);
+                st->close_sent = 1;
+            }
+            maybe_close_stream(e, s, st);
+        } else if(buf_avail(&st->out) && st->state != 3){
             st->want_close = 1; refresh_stream_events(e, st);
         } else free_stream(e, s, st);
         return;
     }
+    st->bytes_local_rx += (unsigned long long)n;
     if(!e->cfg->is_server && st->state < 2){
         if(buf_avail(&st->hs) + (size_t)n > 1024){
             free_stream(e, s, st); return; /* greeting tak selesai */
@@ -1107,7 +1169,9 @@ static void on_stream_writable(engine_t *e, stream_t *st){
             else refresh_stream_events(e, st);
             return;
         }
-        refresh_stream_events(e, st);
+        log_always("CONNECT_OK stream %u out_pending=%zu",
+                   st->id, buf_avail(&st->out));
+        maybe_close_stream(e, s, st);
         return;
     }
     while(buf_avail(&st->out)){
@@ -1115,12 +1179,14 @@ static void on_stream_writable(engine_t *e, stream_t *st){
                          buf_avail(&st->out), MSG_NOSIGNAL);
         if(n < 0){
             if(errno == EAGAIN || errno == EWOULDBLOCK) break;
-            free_stream(e, s, st); return;
+            st->close_reason = "write_err";
+            log_always("WRITE_ERR stream %u errno=%d", st->id, errno);
+            close_stream_notify(e, s, st); return;
         }
+        st->bytes_local_tx += (unsigned long long)n;
         buf_consume(&st->out, (size_t)n);
     }
-    if(!buf_avail(&st->out) && st->want_close){ free_stream(e, s, st); return; }
-    refresh_stream_events(e, st);
+    maybe_close_stream(e, s, st);
 }
 static void on_listener(engine_t *e){
     for(;;){
@@ -1440,7 +1506,7 @@ int hop_run(const hop_config *cfg){
             case EV_STREAM: {
                 stream_t *st = ev->obj;
                 if(re & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR))
-                    on_stream_readable(&e, st);
+                    on_stream_readable(&e, st, re);
                 if(!st->ev.dead && (re & EPOLLOUT))
                     on_stream_writable(&e, st);
                 break;
