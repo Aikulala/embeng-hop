@@ -198,6 +198,15 @@ def main():
         txt = open(log, errors="ignore").read()
         assert "AddressSanitizer" not in txt and "runtime error" not in txt, log
     if fails:
+        # dump log biar kegagalan CI bisa didiagnosis tanpa rerun buta
+        for log in ("/tmp/hop-srv.log", "/tmp/hop-cli1.log",
+                    "/tmp/hop-cli2.log"):
+            try:
+                print(f"--- {log} (tail) ---")
+                print("\n".join(open(log, errors="ignore")
+                                .read().splitlines()[-30:]))
+            except OSError:
+                pass
         print("GAGAL:", fails); sys.exit(1)
     print("integration: semua ok")
 
