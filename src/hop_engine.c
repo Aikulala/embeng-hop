@@ -133,6 +133,11 @@ static void logf_(engine_t *e, const char *fmt, ...){
     fprintf(stderr, "[hop] "); vfprintf(stderr, fmt, ap); fputc('\n', stderr);
     va_end(ap);
 }
+static void log_always(const char *fmt, ...){
+    va_list ap; va_start(ap, fmt);
+    fprintf(stderr, "[hop] "); vfprintf(stderr, fmt, ap); fputc('\n', stderr);
+    va_end(ap);
+}
 static int buf_append(buf_t *b, const void *data, size_t len){
     if(b->off && b->off == b->len){ b->off = b->len = 0; }
     if(b->len + len > b->cap){
@@ -585,8 +590,12 @@ static void on_dns_results(engine_t *e){
         pthread_mutex_unlock(&e->dns_mu);
         if(!r) return;
         session_t *sess = find_session(e, r->sid);
-        int late = now_ms() > r->deadline_ms;
-        if(!sess || late || r->err != 0 || !r->res){
+        /* Hasil DNS valid yang lewat deadline tetap dipakai: membuangnya
+         * menutup stream (EOF 0 byte) padahal alamatnya sudah ketemu. */
+        if(!sess || r->err != 0 || !r->res){
+            if(sess && r->kind == 1)
+                log_always("stream %u dns gagal host=%s err=%d",
+                           r->id, r->host, r->err);
             if(r->kind == 1 && sess){
                 stream_t *st = find_stream_gen(sess, r->id, r->stream_gen);
                 if(st) close_stream_notify(e, sess, st);
@@ -600,6 +609,8 @@ static void on_dns_results(engine_t *e){
             st->dns_pending = 0;
             struct addrinfo *res = r->res; r->res = NULL;
             if(!stream_connect_addrs(e, sess, st, res)){
+                log_always("stream %u connect gagal semua alamat host=%s",
+                           st->id, r->host);
                 freeaddrinfo(res);
                 close_stream_notify(e, sess, st);
             }
@@ -656,7 +667,7 @@ static void handle_open(engine_t *e, session_t *s, uint32_t id,
         return;
     }
     if(dest_blocked(e, (void*)&sa)){
-        logf_(e, "stream %u tujuan internal ditolak", id);
+        log_always("stream %u tujuan internal ditolak", id);
         send_frame(s, FRAME_CLOSE, id, NULL, 0); return;
     }
     int fd = socket(sa.ss_family, SOCK_STREAM, 0);
@@ -666,7 +677,10 @@ static void handle_open(engine_t *e, session_t *s, uint32_t id,
     stream_t *st = new_stream(e, s, fd, id);
     if(!st){ close(fd); send_frame(s, FRAME_CLOSE, id, NULL, 0); return; }
     if(rc != 0 && errno == EINPROGRESS) st->connecting = 1;
-    else if(rc != 0){ close_stream_notify(e, s, st); return; }
+    else if(rc != 0){
+        log_always("stream %u connect gagal errno=%d", id, errno);
+        close_stream_notify(e, s, st); return;
+    }
     refresh_stream_events(e, st);
     logf_(e, "stream %u open", id);
 }
@@ -687,6 +701,7 @@ static void handle_frame(engine_t *e, session_t *s, uint8_t ftype, uint32_t id,
         if(a) free_assoc(e, s, a);
     } else if(ftype == FRAME_CLOSE){
         stream_t *st = find_stream(s, id);
+        if(st) log_always("stream %u ditutup peer", id);
         if(!st) return;
         if(buf_avail(&st->out)){ st->want_close = 1; st->read_eof = 1;
                                  refresh_stream_events(e, st); }
@@ -1085,7 +1100,10 @@ static void on_stream_writable(engine_t *e, stream_t *st){
                 }
                 close(fd); ai = ai->ai_next;
             }
-            if(!ok) close_stream_notify(e, s, st);
+            if(!ok){
+                log_always("stream %u connect gagal errno=%d", st->id, err);
+                close_stream_notify(e, s, st);
+            }
             else refresh_stream_events(e, st);
             return;
         }
