@@ -1,0 +1,21 @@
+[Unit]
+Description=embeng-hop UDP port-hopping tunnel server
+After=network-online.target nftables.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/embeng-hop-server --config /etc/embeng-hop/server.conf
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+LimitNOFILE=65536
+# user khusus disarankan: buat user embenghop lalu aktifkan dua baris ini
+#User=embenghop
+#Group=embenghop
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,16 @@
+# Tabel terpisah: tidak menyentuh aturan SSH/sistem lain.
+# Rentang eksternal 20000-31999/udp di-redirect ke port internal 19443
+# (di bawah ephemeral range default Linux 32768-60999).
+table ip embeng_hop {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        udp dport 20000-31999 redirect to :19443
+    }
+}
+# IPv6 (aktifkan hanya jika VPS punya IPv6 global dan client membutuhkannya):
+#table ip6 embeng_hop6 {
+#    chain prerouting {
+#        type nat hook prerouting priority dstnat; policy accept;
+#        udp dport 20000-31999 redirect to :19443
+#    }
+#}

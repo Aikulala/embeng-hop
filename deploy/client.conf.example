@@ -1,0 +1,13 @@
+server = IP_ATAU_DOMAIN_VPS
+psk = GANTI_64_HEX_YANG_SAMA_DENGAN_SERVER
+socks = 127.0.0.1:1080
+port_range = 20000-31999
+mtu = 1280
+pad = 0-64
+pad_buckets = true
+mode = whitened
+hop_ms = 15000-45000
+hop_bytes = 2097152-8388608
+rebind_local_port = true
+keepalive_ms = 8000-21000
+verbose = false
