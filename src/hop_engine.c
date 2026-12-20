@@ -476,6 +476,7 @@ static void on_assoc_readable(engine_t *e, assoc_t *a){
         send_wire(e, s, HOP_PKT_UDP, frame, 4 + (size_t)alen + (size_t)n);
     } else {
         if(n < 4 || buf[2] != 0) return; /* FRAG unsupported */
+        if(buf[3] == 4) return; /* UDP IPv6: drop lokal, VPS IPv4-only */
         int used = addr_decode(buf + 3, (size_t)n - 3, SOCK_DGRAM, NULL, NULL);
         if(used < 0 || 3 + (size_t)used > (size_t)n) return;
         memcpy(&a->app, &src, sl); a->app_len = sl; a->have_app = 1;
@@ -610,7 +611,13 @@ static void socks_process(engine_t *e, stream_t *st){
             uint8_t addr[300];
             memcpy(addr, p + 3, (size_t)used);
             buf_consume(&st->hs, 3 + (size_t)used);
-            if(cmd == 1){                        /* CONNECT */
+            if(cmd == 1 && addr[0] == 4){        /* CONNECT IPv6: VPS
+                IPv4-only, tolak cepat (host unreachable) supaya aplikasi
+                langsung fallback IPv4, jangan diteruskan ke server. */
+                socks_reply(st, 4, NULL);
+                st->want_close = 1; st->read_eof = 1;
+                logf_(e, "socks connect ipv6 ditolak (fallback ipv4)");
+            } else if(cmd == 1){                 /* CONNECT */
                 st->id = ++e->next_stream_id;
                 send_frame(s, FRAME_OPEN, st->id, addr, (size_t)used);
                 socks_reply(st, 0, NULL);
