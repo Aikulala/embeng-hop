@@ -21,13 +21,12 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import androidx.appcompat.app.AppCompatActivity;
+import android.app.Activity;
 
-import com.google.android.material.button.MaterialButton;
-import com.google.android.material.card.MaterialCardView;
-import com.google.android.material.materialswitch.MaterialSwitch;
-import com.google.android.material.textfield.TextInputEditText;
-import com.google.android.material.textfield.TextInputLayout;
+import android.widget.Button;
+import android.graphics.drawable.GradientDrawable;
+import android.widget.Switch;
+import android.widget.EditText;
 
 import java.io.File;
 import java.io.FileWriter;
@@ -43,13 +42,13 @@ import java.net.Socket;
  *  hev; SOCKS mode: HopSocksService (FGS saja).
  *  Server domain di-resolve engine C via getaddrinfo AF_UNSPEC, jadi
  *  aman di jaringan seluler IPv6-only/NAT64 walau VPS IPv4-only. */
-public class MainActivity extends AppCompatActivity {
-    private TextInputEditText serverInput, pskInput, socksInput, sniInput;
+public class MainActivity extends Activity {
+    private EditText serverInput, pskInput, socksInput, sniInput;
     private RadioGroup modeGroup;
     private RadioButton modeHop, modeStun, mode443;
     private CheckBox insecureCheck;
-    private MaterialSwitch vpnSwitch;
-    private MaterialButton toggle;
+    private Switch vpnSwitch;
+    private Button toggle;
     private TextView status, logView;
     private SharedPreferences pref;
     private boolean starting;
@@ -100,12 +99,13 @@ public class MainActivity extends AppCompatActivity {
         ver.setTextColor(Color.parseColor("#AAAAAA"));
         root.addView(ver);
 
-        MaterialCardView card = new MaterialCardView(this);
-        card.setRadius(20 * dp);
-        card.setCardElevation(0);
-        card.setCardBackgroundColor(Color.parseColor("#1A1A1A"));
-        card.setStrokeColor(Color.parseColor("#2A2A2A"));
-        card.setStrokeWidth(dp);
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable cardBg = new GradientDrawable();
+        cardBg.setCornerRadius(20 * dp);
+        cardBg.setColor(Color.parseColor("#1A1A1A"));
+        cardBg.setStroke(dp, Color.parseColor("#2A2A2A"));
+        card.setBackground(cardBg);
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(18 * dp, 18 * dp, 18 * dp, 18 * dp);
@@ -142,7 +142,7 @@ public class MainActivity extends AppCompatActivity {
         modeGroup.setOnCheckedChangeListener((g, id) -> applyModeUi());
         applyModeUi();
 
-        vpnSwitch = new MaterialSwitch(this);
+        vpnSwitch = new Switch(this);
         vpnSwitch.setText("VPN Mode (TUN) — mati = SOCKS5 Only");
         vpnSwitch.setTextColor(Color.WHITE);
         vpnSwitch.setChecked(pref.getBoolean("vpnMode", true));
@@ -154,8 +154,12 @@ public class MainActivity extends AppCompatActivity {
         cardLp.topMargin = 20 * dp;
         root.addView(card, cardLp);
 
-        toggle = new MaterialButton(this);
-        toggle.setCornerRadius(28 * dp);
+        toggle = new Button(this);
+        GradientDrawable toggleBg = new GradientDrawable();
+        toggleBg.setCornerRadius(28 * dp);
+        toggleBg.setColor(Color.parseColor("#4ADE80"));
+        toggle.setBackground(toggleBg);
+        toggle.setTextColor(Color.BLACK);
         toggle.setTextSize(17);
         toggle.setOnClickListener(v -> {
             if (isRunning()) stopAll();
@@ -176,12 +180,13 @@ public class MainActivity extends AppCompatActivity {
         stLp.topMargin = 14 * dp;
         root.addView(status, stLp);
 
-        MaterialCardView logCard = new MaterialCardView(this);
-        logCard.setRadius(16 * dp);
-        logCard.setCardElevation(0);
-        logCard.setCardBackgroundColor(Color.parseColor("#050C08"));
-        logCard.setStrokeColor(Color.parseColor("#1E3A2A"));
-        logCard.setStrokeWidth(dp);
+        LinearLayout logCard = new LinearLayout(this);
+        logCard.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable logBg = new GradientDrawable();
+        logBg.setCornerRadius(16 * dp);
+        logBg.setColor(Color.parseColor("#050C08"));
+        logBg.setStroke(dp, Color.parseColor("#1E3A2A"));
+        logCard.setBackground(logBg);
         logView = new TextView(this);
         logView.setTextColor(Color.parseColor("#4ADE80"));
         logView.setTextSize(12);
@@ -260,22 +265,26 @@ public class MainActivity extends AppCompatActivity {
                 : m == 2 ? "UDP 443 + SNI" : "STUN UDP 3478";
     }
 
-    private TextInputEditText field(LinearLayout root, String hint,
+    private EditText field(LinearLayout root, String hint,
                                     String value) {
         int dp = (int) getResources().getDisplayMetrics().density;
-        TextInputLayout layout = new TextInputLayout(this, null,
-                com.google.android.material.R.style
-                        .Widget_Material3_TextInputLayout_OutlinedBox);
-        layout.setHint(hint);
-        TextInputEditText e = new TextInputEditText(layout.getContext());
+        EditText e = new EditText(this);
+        e.setHint(hint);
+        e.setHintTextColor(Color.parseColor("#8A8A93"));
         e.setText(value);
+        e.setTextColor(Color.WHITE);
         e.setSingleLine(true);
-        layout.addView(e);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(12 * dp);
+        bg.setColor(Color.parseColor("#111111"));
+        bg.setStroke(dp, Color.parseColor("#2A2A2A"));
+        e.setBackground(bg);
+        e.setPadding(12 * dp, 12 * dp, 12 * dp, 12 * dp);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.bottomMargin = 12 * dp;
-        root.addView(layout, lp);
+        root.addView(e, lp);
         return e;
     }
 
