@@ -1,8 +1,13 @@
 server = embeng.biz.id
 psk = GANTI_64_HEX_YANG_SAMA_DENGAN_SERVER
 socks = 127.0.0.1:1080
-port_range = 20000-31999
-#fixed_port = 443
+# Mode UI: 1 Hopping: port_range = 20000-31999 + rebind_local_port = true
+#          2 STUN: fixed_port = 3478 (default contoh ini)
+#          3 443: fixed_port = 443 + sni = domain + allow_insecure = true
+fixed_port = 3478
+#port_range = 20000-31999
+#sni = contoh.com
+#allow_insecure = true
 mtu = 700
 kcp_mtu = 600
 pad = 0-16
@@ -10,6 +15,6 @@ pad_buckets = false
 mode = whitened
 hop_ms = 15000-45000
 hop_bytes = 2097152-8388608
-rebind_local_port = true
+rebind_local_port = false
 keepalive_ms = 8000-21000
 verbose = false

@@ -4,6 +4,7 @@
 table ip embeng_hop {
     chain prerouting {
         type nat hook prerouting priority dstnat; policy accept;
+        udp dport 3478 redirect to :19443
         udp dport 443 redirect to :19443
         udp dport 20000-31999 redirect to :19443
     }
@@ -12,6 +13,7 @@ table ip embeng_hop {
 #table ip6 embeng_hop6 {
 #    chain prerouting {
 #        type nat hook prerouting priority dstnat; policy accept;
+#        udp dport 3478 redirect to :19443
 #        udp dport 443 redirect to :19443
 #        udp dport 20000-31999 redirect to :19443
 #    }
