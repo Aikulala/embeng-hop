@@ -1,7 +1,9 @@
 apply plugin: "com.android.application"
+
 android {
     namespace "com.embeng.hop"
     compileSdk 34
+
     defaultConfig {
         applicationId "com.embeng.hop"
         minSdk 26
@@ -10,15 +12,12 @@ android {
         versionName "0.1.0-hop12"
         ndk { abiFilters "arm64-v8a" }
     }
+
     buildTypes {
         release { minifyEnabled false }
     }
+
     packagingOptions {
         jniLibs { useLegacyPackaging true }
     }
-}
-
-dependencies {
-    implementation "androidx.appcompat:appcompat:1.7.0"
-    implementation "com.google.android.material:material:1.12.0"
 }
