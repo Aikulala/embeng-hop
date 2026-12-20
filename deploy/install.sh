@@ -29,7 +29,8 @@ if [ ! -f /etc/embeng-hop/server.conf ]; then
 psk = $PSK
 listen = 0.0.0.0:19443
 port_range = 20000-31999
-mtu = 1280
+mtu = 1100
+kcp_mtu = 1000
 pad = 0-64
 pad_buckets = true
 mode = whitened
