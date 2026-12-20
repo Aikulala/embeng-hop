@@ -23,7 +23,9 @@ install -m 0755 "$BIN" /usr/local/bin/embeng-hop-server
 mkdir -p /etc/embeng-hop
 if [ ! -f /etc/embeng-hop/server.conf ]; then
     PSK="$(openssl rand -hex 32)"
-    cat > /etc/embeng-hop/server.conf <<EOF
+    # umask 077 + install -m 600: tidak ada jendela izin longgar,
+    # PSK tidak dicetak ke stdout/log.
+    ( umask 077; cat > /etc/embeng-hop/server.conf.tmp <<EOF
 psk = $PSK
 listen = 0.0.0.0:19443
 port_range = 20000-31999
@@ -32,13 +34,21 @@ pad = 0-64
 pad_buckets = true
 mode = whitened
 session_timeout = 180
+max_sessions = 64
+max_streams_per_session = 256
+max_udp_assocs_per_session = 64
+allow_private_dest = false
 verbose = false
 EOF
-    chmod 600 /etc/embeng-hop/server.conf
-    echo "PSK baru dibuat, simpan buat client:"
-    echo "$PSK"
+    )
+    install -m 600 /etc/embeng-hop/server.conf.tmp /etc/embeng-hop/server.conf
+    rm -f /etc/embeng-hop/server.conf.tmp
+    unset PSK
+    echo "PSK baru dibuat di /etc/embeng-hop/server.conf (600)."
+    echo "Ambil buat client dengan: grep '^psk' /etc/embeng-hop/server.conf"
 else
-    echo "server.conf sudah ada, tidak ditimpa"
+    chmod 600 /etc/embeng-hop/server.conf
+    echo "server.conf sudah ada, tidak ditimpa (izin dipastikan 600)"
 fi
 
 echo "== sysctl buffer UDP =="
