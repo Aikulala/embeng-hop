@@ -1,0 +1,29 @@
+#ifndef HOP_CONFIG_H
+#define HOP_CONFIG_H
+#include "hop.h"
+
+struct hop_config {
+    int  is_server;
+    char listen_host[64];   /* server: bind host; client: socks bind host */
+    int  listen_port;       /* server: UDP port (19443); client: socks port */
+    char server_host[256];  /* client only */
+    int  port_lo, port_hi;  /* client hop range; server: informational */
+    uint8_t psk[HOP_PSK_LEN];
+    int  have_psk;
+    hop_wire_cfg wire;
+    int  kcp_mtu;           /* KCP segment MTU (payload of one wire packet) */
+    int  kcp_nodelay, kcp_interval, kcp_resend, kcp_nc;
+    int  kcp_sndwnd, kcp_rcvwnd;
+    int  hop_ms_min, hop_ms_max;       /* client hop interval */
+    long hop_bytes_min, hop_bytes_max; /* client hop byte quota */
+    int  rebind_local;                 /* client make-before-break rebind */
+    int  keepalive_ms_min, keepalive_ms_max;
+    int  session_timeout_s;            /* server idle session cleanup */
+    int  verbose;
+};
+
+void hop_config_defaults(hop_config *c, int is_server);
+int  hop_config_load_file(hop_config *c, const char *path);
+int  hop_config_apply(hop_config *c, const char *key, const char *value);
+
+#endif
