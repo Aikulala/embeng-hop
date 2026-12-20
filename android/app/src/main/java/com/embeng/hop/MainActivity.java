@@ -12,7 +12,10 @@ import android.os.Handler;
 import android.os.Looper;
 import android.view.ViewGroup;
 import android.view.Gravity;
+import android.widget.CheckBox;
 import android.widget.ImageView;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -41,7 +44,10 @@ import java.net.Socket;
  *  Server domain di-resolve engine C via getaddrinfo AF_UNSPEC, jadi
  *  aman di jaringan seluler IPv6-only/NAT64 walau VPS IPv4-only. */
 public class MainActivity extends AppCompatActivity {
-    private TextInputEditText serverInput, pskInput, socksInput;
+    private TextInputEditText serverInput, pskInput, socksInput, sniInput;
+    private RadioGroup modeGroup;
+    private RadioButton modeHop, modeStun, mode443;
+    private CheckBox insecureCheck;
     private MaterialSwitch vpnSwitch;
     private MaterialButton toggle;
     private TextView status, logView;
@@ -89,7 +95,7 @@ public class MainActivity extends AppCompatActivity {
         root.addView(title);
 
         TextView ver = new TextView(this);
-        ver.setText("versi 0.1.0-hop11 • UDP VPN port hopping");
+        ver.setText("versi 0.1.0-hop12 • Hopping / STUN / 443");
         ver.setGravity(Gravity.CENTER);
         ver.setTextColor(Color.parseColor("#AAAAAA"));
         root.addView(ver);
@@ -111,6 +117,30 @@ public class MainActivity extends AppCompatActivity {
         pskInput = field(form, "PSK (64 hex)", pref.getString("psk", ""));
         socksInput = field(form, "Port SOCKS5 lokal",
                 pref.getString("socks", "1080"));
+
+        TextView modeLabel = new TextView(this);
+        modeLabel.setText("Mode koneksi");
+        modeLabel.setTextColor(Color.WHITE);
+        form.addView(modeLabel);
+        modeGroup = new RadioGroup(this);
+        modeHop = modeRadio("1. Hopping (20000-31999)");
+        modeStun = modeRadio("2. STUN (UDP 3478 tetap)");
+        mode443 = modeRadio("3. UDP 443 tetap + SNI");
+        modeGroup.addView(modeHop);
+        modeGroup.addView(modeStun);
+        modeGroup.addView(mode443);
+        form.addView(modeGroup);
+        sniInput = field(form, "Domain SNI (khusus mode 443)",
+                pref.getString("sni", ""));
+        insecureCheck = new CheckBox(this);
+        insecureCheck.setText("Allow insecure (otomatis di mode 443)");
+        insecureCheck.setTextColor(Color.WHITE);
+        form.addView(insecureCheck);
+        int savedMode = pref.getInt("connMode", 1);
+        (savedMode == 0 ? modeHop : savedMode == 2 ? mode443 : modeStun)
+                .setChecked(true);
+        modeGroup.setOnCheckedChangeListener((g, id) -> applyModeUi());
+        applyModeUi();
 
         vpnSwitch = new MaterialSwitch(this);
         vpnSwitch.setText("VPN Mode (TUN) — mati = SOCKS5 Only");
@@ -193,15 +223,41 @@ public class MainActivity extends AppCompatActivity {
                 : run ? "DISCONNECT" : "CONNECT");
         toggle.setEnabled(!starting);
         vpnSwitch.setEnabled(!run && !starting);
+        modeHop.setEnabled(!run && !starting);
+        modeStun.setEnabled(!run && !starting);
+        mode443.setEnabled(!run && !starting);
+        if (!run && !starting) applyModeUi();
+        else sniInput.setEnabled(false);
         if (!starting) {
             status.setText(HopVpnService.running
-                    ? "VPN jalan: TUN -> SOCKS5 lokal -> server (hop 20000-31999)"
+                    ? "VPN jalan: TUN -> SOCKS5 lokal -> server (" + modeName(connMode()) + ")"
                     : HopSocksService.running
                     ? "SOCKS5-only jalan di 127.0.0.1:"
                         + socksInput.getText().toString().trim()
                     : "Isi server + PSK, lalu CONNECT.");
         }
         logView.setText(HopLog.dump());
+    }
+
+    private RadioButton modeRadio(String text) {
+        RadioButton r = new RadioButton(this);
+        r.setText(text);
+        r.setTextColor(Color.WHITE);
+        return r;
+    }
+    /** 0=hopping, 1=STUN 3478, 2=443+SNI. */
+    private int connMode() {
+        return modeHop.isChecked() ? 0 : mode443.isChecked() ? 2 : 1;
+    }
+    private void applyModeUi() {
+        boolean m443 = connMode() == 2;
+        sniInput.setEnabled(m443);
+        insecureCheck.setChecked(m443);
+        insecureCheck.setEnabled(false);
+    }
+    private String modeName(int m) {
+        return m == 0 ? "Hopping 20000-31999"
+                : m == 2 ? "UDP 443 + SNI" : "STUN UDP 3478";
     }
 
     private TextInputEditText field(LinearLayout root, String hint,
@@ -256,11 +312,19 @@ public class MainActivity extends AppCompatActivity {
         final String psk = pskInput.getText().toString().trim();
         final String socks = socksInput.getText().toString().trim();
         final boolean vpnMode = vpnSwitch.isChecked();
+        final int mode = connMode();
+        final String sni = sniInput.getText().toString().trim();
         final int socksPort;
         try {
             socksPort = Integer.parseInt(socks);
         } catch (NumberFormatException e) {
             Toast.makeText(this, "Port SOCKS tidak valid",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (mode == 2 && !sni.matches(
+                "[A-Za-z0-9.-]+\\.[A-Za-z]{2,}")) {
+            Toast.makeText(this, "Mode 443: isi domain SNI yang valid",
                     Toast.LENGTH_LONG).show();
             return;
         }
@@ -273,6 +337,7 @@ public class MainActivity extends AppCompatActivity {
         }
         pref.edit().putString("server", server).putString("psk", psk)
                 .putString("socks", socks).putBoolean("vpnMode", vpnMode)
+                .putInt("connMode", mode).putString("sni", sni)
                 .apply();
         starting = true;
         refreshState();
@@ -283,8 +348,18 @@ public class MainActivity extends AppCompatActivity {
                     w.write("server = " + server + "\n");
                     w.write("psk = " + psk + "\n");
                     w.write("socks = 127.0.0.1:" + socksPort + "\n");
-                    w.write("port_range = 20000-31999\n");
-                    w.write("rebind_local_port = true\n");
+                    if (mode == 0) {
+                        w.write("port_range = 20000-31999\n");
+                        w.write("rebind_local_port = true\n");
+                    } else if (mode == 2) {
+                        w.write("fixed_port = 443\n");
+                        w.write("rebind_local_port = false\n");
+                        w.write("sni = " + sni + "\n");
+                        w.write("allow_insecure = true\n");
+                    } else {
+                        w.write("fixed_port = 3478\n");
+                        w.write("rebind_local_port = false\n");
+                    }
                     w.write("mtu = 700\n");
                     w.write("kcp_mtu = 600\n");
                     w.write("pad = 0-16\n");
@@ -293,7 +368,8 @@ public class MainActivity extends AppCompatActivity {
                 }
                 HopLog.add("engine start, mode "
                         + (vpnMode ? "VPN/TUN" : "SOCKS5-only")
-                        + ", server " + server);
+                        + ", server " + server + ", " + modeName(mode)
+                        + (mode == 2 ? " sni=" + sni : ""));
                 if (!HopNative.start(cfg.getAbsolutePath())) {
                     HopLog.add("engine menolak start (state belum berhenti)");
                     ui.post(() -> { starting = false; refreshState(); });
