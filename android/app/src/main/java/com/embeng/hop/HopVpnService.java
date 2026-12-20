@@ -25,7 +25,7 @@ import android.os.ParcelFileDescriptor;
  * - MTU TUN/hev 1280: minimum MTU IPv6. MTU 1200 (hop4) membuat
  *   Android menolak alamat fd00::2 saat establish ("Cannot set
  *   address") karena interface di bawah minimum IPv6 1280.
- *   Datagram wire mtu 1280; TCP dipecah KCP (mtu 1100) apa pun MTU
+ *   Datagram wire mtu 700; TCP dipecah KCP (mtu 600) apa pun MTU
  *   TUN, raw UDP mendekati ukuran penuh bisa kepotong di engine
  *   (DNS/STUN jauh di bawah batas).
  *

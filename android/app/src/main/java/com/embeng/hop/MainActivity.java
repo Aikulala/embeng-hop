@@ -89,7 +89,7 @@ public class MainActivity extends AppCompatActivity {
         root.addView(title);
 
         TextView ver = new TextView(this);
-        ver.setText("versi 0.1.0-hop8 • UDP VPN port-hopping");
+        ver.setText("versi 0.1.0-hop9 • UDP VPN port-hopping");
         ver.setGravity(Gravity.CENTER);
         ver.setTextColor(Color.parseColor("#AAAAAA"));
         root.addView(ver);
@@ -281,8 +281,10 @@ public class MainActivity extends AppCompatActivity {
                     w.write("psk = " + psk + "\n");
                     w.write("socks = 127.0.0.1:" + socksPort + "\n");
                     w.write("port_range = 20000-31999\n");
-                    w.write("mtu = 1100\n");
-                    w.write("kcp_mtu = 1000\n");
+                    w.write("mtu = 700\n");
+                    w.write("kcp_mtu = 600\n");
+                    w.write("pad = 0-16\n");
+                    w.write("pad_buckets = false\n");
                     w.write("verbose = false\n");
                 }
                 HopLog.add("engine start, mode "
