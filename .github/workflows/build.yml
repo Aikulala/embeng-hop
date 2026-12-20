@@ -7,12 +7,18 @@ on:
 jobs:
   linux:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      # Paket buatan proses lokal TIDAK lewat PREROUTING (itu buat paket
+      # masuk dari interface); redirect loopback harus di OUTPUT, kalau
+      # tidak client hop ke 20000:20019 yang tidak ada listener-nya dan
+      # integration test timeout semua.
       - name: Redirect rentang hop ke port internal (buat integration test)
         run: |
-          sudo iptables -t nat -A PREROUTING -i lo -p udp \
+          sudo iptables -t nat -A OUTPUT -p udp -d 127.0.0.1 \
             --dport 20000:20019 -j REDIRECT --to-ports 19443
+          sudo iptables -t nat -L OUTPUT -n -v
       - name: Build + unit + integration test
         run: make test
       - name: Sanitizer test (ASan + UBSan)
@@ -32,15 +38,24 @@ jobs:
 
   android:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
+      # packages wajib eksplisit: default setup-android@v3 minta paket
+      # "tools" yang sudah dihapus dari cmdline-tools baru, sdkmanager
+      # gagal "Failed to find package 'tools'".
       - uses: android-actions/setup-android@v3
-      - name: Install NDK + platform
-        run: sdkmanager "ndk;26.1.10909125" "platforms;android-34" "build-tools;34.0.0"
+        with:
+          accept-android-sdk-licenses: true
+          packages: >-
+            platform-tools
+            platforms;android-34
+            build-tools;34.0.0
+            ndk;26.1.10909125
       - name: Build client arm64 + JNI lib
         run: |
           export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/26.1.10909125"
