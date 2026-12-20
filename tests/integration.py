@@ -373,6 +373,17 @@ def main():
     for p in procs:
         try: p.wait(timeout=5)
         except subprocess.TimeoutExpired: p.kill()
+    # log diagnostik hop8: SESSION_NEW (lokal) beda dari SESSION_OK
+    # (balasan valid pertama), UDP_STATS periodik/rotasi ada.
+    cli = open("/tmp/hop-cli1.log", errors="ignore").read()
+    assert "SESSION_NEW" in cli, "SESSION_NEW tidak ada di log client"
+    assert "SESSION_OK" in cli and "balasan_valid_pertama" in cli, \
+        "SESSION_OK balasan pertama tidak ada di log client"
+    assert cli.index("SESSION_NEW") < cli.index("SESSION_OK"), \
+        "SESSION_OK muncul sebelum SESSION_NEW"
+    assert "UDP_STATS udp_tx=" in cli and "udp_rx=" in cli and \
+        "drop_aead=" in cli and "port_lokal=" in cli and \
+        "port_tujuan=" in cli, "UDP_STATS tidak lengkap di log client"
     # sanitizer error = gagal
     for log in ("/tmp/hop-srv.log", "/tmp/hop-cli1.log", "/tmp/hop-cli2.log"):
         txt = open(log, errors="ignore").read()
