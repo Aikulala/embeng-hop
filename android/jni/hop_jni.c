@@ -14,6 +14,7 @@ enum hop_state { ST_STOPPED, ST_STARTING, ST_RUNNING, ST_STOPPING };
 static JavaVM *g_vm;
 static jclass g_native_cls;      /* GlobalRef */
 static jmethodID g_protect_mid;
+static jmethodID g_log_mid;
 static pthread_t g_thread;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static enum hop_state g_state = ST_STOPPED;
@@ -34,12 +35,28 @@ static int protect_cb(int fd){
     return ok;
 }
 
+static void log_cb(const char *line){
+    if(!g_vm || !g_native_cls || !g_log_mid) return;
+    JNIEnv *env = NULL; int attached = 0;
+    if((*g_vm)->GetEnv(g_vm, (void**)&env, JNI_VERSION_1_6) != JNI_OK){
+        if((*g_vm)->AttachCurrentThread(g_vm, &env, NULL) != JNI_OK) return;
+        attached = 1;
+    }
+    jstring s = (*env)->NewStringUTF(env, line);
+    if(s){
+        (*env)->CallStaticVoidMethod(env, g_native_cls, g_log_mid, s);
+        (*env)->DeleteLocalRef(env, s);
+    }
+    if((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if(attached) (*g_vm)->DetachCurrentThread(g_vm);
+}
 static void *run_thread(void *arg){
     char *config_path = arg;   /* milik thread ini, free di sini */
     pthread_mutex_lock(&g_mu);
     if(g_state == ST_STARTING) g_state = ST_RUNNING;
     pthread_mutex_unlock(&g_mu);
     hop_set_protect_cb(protect_cb);
+    hop_set_log_cb(log_cb);
     hop_run_config_file(config_path, 0);
     free(config_path);
     pthread_mutex_lock(&g_mu);
@@ -61,6 +78,8 @@ Java_com_embeng_hop_HopNative_start(JNIEnv *env, jclass cls, jstring path){
         g_native_cls = (*env)->NewGlobalRef(env, cls);
         g_protect_mid = (*env)->GetStaticMethodID(env, cls, "protectFd",
                                                   "(I)Z");
+        g_log_mid = (*env)->GetStaticMethodID(env, cls, "onNativeLog",
+                                              "(Ljava/lang/String;)V");
         if(!g_native_cls || !g_protect_mid){
             pthread_mutex_unlock(&g_mu);
             return JNI_FALSE;
