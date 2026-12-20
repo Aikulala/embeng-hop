@@ -63,7 +63,7 @@ jobs:
           CLANG="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
           $CLANG -std=c11 -Wall -Wextra -Wno-unused-parameter -O2 \
-            -fPIC -shared -Isrc -Ithird_party/monocypher -Ithird_party/ikcp \
+            -fPIC -shared -pthread -Isrc -Ithird_party/monocypher -Ithird_party/ikcp \
             -o android/app/src/main/jniLibs/arm64-v8a/libhopjni.so \
             android/jni/hop_jni.c src/hop_wire.c src/hop_config.c \
             src/hop_engine.c third_party/monocypher/monocypher.c \
