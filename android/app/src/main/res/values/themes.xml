@@ -1,13 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.EmbengHop" parent="Theme.Material3.Dark.NoActionBar">
-        <item name="colorPrimary">#4ADE80</item>
-        <item name="colorOnPrimary">#052E16</item>
-        <item name="colorSecondary">#5EEAD4</item>
-        <item name="colorSurface">#1A1A1A</item>
-        <item name="colorOnSurface">#F5F5F5</item>
-        <item name="colorSurfaceVariant">#242424</item>
-        <item name="colorOnSurfaceVariant">#BDBDBD</item>
+    <style name="Theme.EmbengHop" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:colorPrimary">#4ADE80</item>
+        <item name="android:colorAccent">#4ADE80</item>
+        <item name="android:colorBackground">#0F0F0F</item>
+        <item name="android:textColorPrimary">#F5F5F5</item>
+        <item name="android:textColorSecondary">#BDBDBD</item>
         <item name="android:windowBackground">#0F0F0F</item>
         <item name="android:statusBarColor">#0F0F0F</item>
         <item name="android:navigationBarColor">#0F0F0F</item>
