@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Integration test embeng-hop: SOCKS5 TCP+UDP, port hopping di tengah
+transfer, probe acak silent-drop, multi-session, cleanup sesi idle.
+
+Di mesin normal butuh redirect rentang hop -> 19443 (nftables/iptables,
+lihat README) ATAU set HOP_USE_SHIM=1 untuk shim UDP lokal (VM tanpa
+UDP loopback). CI memasang aturan iptables lalu jalan tanpa shim.
+"""
+import hashlib, os, socket, struct, subprocess, sys, threading, time
+
+SERVER_BIN, CLIENT_BIN = sys.argv[1], sys.argv[2]
+PSK = "ab" * 32
+SRV_PORT = 19443
+HOP_LO, HOP_HI = 20000, 20019
+ECHO_TCP, ECHO_UDP = 18001, 18002
+SOCKS1, SOCKS2 = 11080, 11081
+
+def udp_loopback_ok():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.bind(("127.0.0.1", 0)); s.settimeout(0.5)
+        c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        c.sendto(b"x", s.getsockname())
+        s.recvfrom(10); return True
+    except OSError:
+        return False
+
+# Re-exec dengan shim kalau UDP loopback diblokir VM.
+if os.environ.get("HOP_USE_SHIM") == "1" or not udp_loopback_ok():
+    shim = os.path.join(os.path.dirname(os.path.abspath(__file__)), "udp_shim.so")
+    if os.path.exists(shim) and os.environ.get("HOP_SHIMMED") != "1":
+        env = dict(os.environ, HOP_SHIMMED="1",
+                   HOP_SHIM_REDIRECT=f"{HOP_LO}-{HOP_HI}:{SRV_PORT}",
+                   LD_PRELOAD=shim)
+        os.execve(sys.executable, [sys.executable] + sys.argv, env)
+    if os.environ.get("HOP_SHIMMED") != "1":
+        print("SKIP: UDP loopback diblokir dan shim tidak ada"); sys.exit(0)
+
+def child_env(binary):
+    env = dict(os.environ)
+    if os.environ.get("HOP_SHIMMED") == "1":
+        preload = env.get("LD_PRELOAD", "")
+        with open(binary, "rb") as f:
+            if b"__asan" in f.read():  # ASan harus preload pertama
+                libasan = subprocess.check_output(
+                    ["cc", "-print-file-name=libasan.so"]).decode().strip()
+                preload = libasan + (":" + preload if preload else "")
+        env["LD_PRELOAD"] = preload
+    return env
+
+procs = []
+def start(args, logname):
+    log = open(logname, "wb")
+    p = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT,
+                         env=child_env(args[0]))
+    procs.append(p); return p
+
+def echo_tcp():
+    srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", ECHO_TCP)); srv.listen(16)
+    def handle(c):
+        try:
+            while True:
+                d = c.recv(65536)
+                if not d: break
+                c.sendall(d)
+        except OSError: pass
+        c.close()
+    while True:
+        c, _ = srv.accept()
+        threading.Thread(target=handle, args=(c,), daemon=True).start()
+
+def echo_udp():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", ECHO_UDP))
+    while True:
+        d, a = s.recvfrom(65536)
+        s.sendto(b"echo:" + d, a)
+
+threading.Thread(target=echo_tcp, daemon=True).start()
+threading.Thread(target=echo_udp, daemon=True).start()
+
+def socks_connect(socks_port, host, port):
+    s = socket.create_connection(("127.0.0.1", socks_port), timeout=10)
+    s.sendall(b"\x05\x01\x00")
+    assert s.recv(2) == b"\x05\x00", "greeting"
+    if host == "127.0.0.1":
+        req = b"\x05\x01\x00\x01" + socket.inet_aton(host)
+    else:
+        hb = host.encode()
+        req = b"\x05\x01\x00\x03" + bytes([len(hb)]) + hb
+    s.sendall(req + struct.pack("!H", port))
+    r = s.recv(10)
+    assert len(r) == 10 and r[1] == 0, f"connect reply {r!r}"
+    return s
+
+def recv_exact(s, n):
+    buf = b""
+    while len(buf) < n:
+        d = s.recv(min(65536, n - len(buf)))
+        if not d: raise ConnectionError(f"eof {len(buf)}/{n}")
+        buf += d
+    return buf
+
+fails = []
+def check(name, fn):
+    try:
+        fn(); print(f"ok {name}")
+    except Exception as e:
+        fails.append(name); print(f"FAIL {name}: {e}")
+
+def main():
+    start([SERVER_BIN, "--psk", PSK, "--listen", f"127.0.0.1:{SRV_PORT}",
+           "--session-timeout", "3", "-v"], "/tmp/hop-srv.log")
+    time.sleep(0.5)
+    client_args = [CLIENT_BIN, "--psk", PSK, "--server", "127.0.0.1",
+                   "--port-range", f"{HOP_LO}-{HOP_HI}",
+                   "--hop-ms", "300-500", "--keepalive-ms", "1000-1500", "-v"]
+    start(client_args + ["--socks", f"127.0.0.1:{SOCKS1}"], "/tmp/hop-cli1.log")
+    time.sleep(0.5)
+
+    def t_transfer_hopping():
+        data = os.urandom(512 * 1024)
+        s = socks_connect(SOCKS1, "127.0.0.1", ECHO_TCP)
+        got = []
+        def reader():
+            got.append(recv_exact(s, len(data)))
+        th = threading.Thread(target=reader); th.start()
+        for i in range(0, len(data), 16384):   # span beberapa hop
+            s.sendall(data[i:i+16384]); time.sleep(0.05)
+        th.join(20)
+        assert got and hashlib.sha256(got[0]).digest() == \
+            hashlib.sha256(data).digest(), "checksum beda"
+        s.close()
+        hops = open("/tmp/hop-cli1.log").read().count("hop ->")
+        assert hops >= 2, f"hop cuma {hops}"
+    check("SOCKS TCP 512KB checksum + hopping di tengah transfer",
+          t_transfer_hopping)
+
+    def t_domain():
+        s = socks_connect(SOCKS1, "localhost", ECHO_TCP)
+        s.sendall(b"domain-ok")
+        assert recv_exact(s, 9) == b"domain-ok"
+        s.close()
+    check("SOCKS CONNECT domain", t_domain)
+
+    def t_udp_assoc():
+        ctrl = socket.create_connection(("127.0.0.1", SOCKS1), timeout=10)
+        ctrl.sendall(b"\x05\x01\x00"); assert ctrl.recv(2) == b"\x05\x00"
+        ctrl.sendall(b"\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00")
+        r = ctrl.recv(10); assert r[1] == 0, r
+        bnd = (socket.inet_ntoa(r[4:8]), struct.unpack("!H", r[8:10])[0])
+        u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.settimeout(5)
+        payload = b"\x00\x00\x00\x01" + socket.inet_aton("127.0.0.1") + \
+                  struct.pack("!H", ECHO_UDP) + b"ping-udp"
+        u.sendto(payload, bnd)
+        d, _ = u.recvfrom(65536)
+        assert d[10:] == b"echo:ping-udp", d
+        ctrl.close(); u.close()
+    check("SOCKS UDP ASSOCIATE echo", t_udp_assoc)
+
+    def t_probe_silent():
+        u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.settimeout(0.7)
+        for size in (10, 64, 300, 1200):
+            u.sendto(os.urandom(size), ("127.0.0.1", SRV_PORT))
+        try:
+            d, _ = u.recvfrom(65536)
+            raise AssertionError(f"probe dibalas {len(d)} byte")
+        except socket.timeout:
+            pass
+        # server masih hidup & tunnel masih jalan
+        s = socks_connect(SOCKS1, "127.0.0.1", ECHO_TCP)
+        s.sendall(b"alive"); assert recv_exact(s, 5) == b"alive"; s.close()
+    check("probe acak silent drop, server tetap hidup", t_probe_silent)
+
+    def t_multi_and_cleanup():
+        c2 = start(client_args + ["--socks", f"127.0.0.1:{SOCKS2}"],
+                   "/tmp/hop-cli2.log")
+        time.sleep(0.5)
+        s = socks_connect(SOCKS2, "127.0.0.1", ECHO_TCP)
+        s.sendall(b"sesi-dua"); assert recv_exact(s, 8) == b"sesi-dua"
+        s.close()
+        c2.terminate(); c2.wait(timeout=5)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if "idle cleanup" in open("/tmp/hop-srv.log").read(): return
+            time.sleep(0.5)
+        raise AssertionError("sesi idle tidak dibersihkan")
+    check("multi-session + cleanup sesi idle", t_multi_and_cleanup)
+
+    for p in procs:
+        if p.poll() is None: p.terminate()
+    for p in procs:
+        try: p.wait(timeout=5)
+        except subprocess.TimeoutExpired: p.kill()
+    # sanitizer error = gagal
+    for log in ("/tmp/hop-srv.log", "/tmp/hop-cli1.log", "/tmp/hop-cli2.log"):
+        txt = open(log, errors="ignore").read()
+        assert "AddressSanitizer" not in txt and "runtime error" not in txt, log
+    if fails:
+        print("GAGAL:", fails); sys.exit(1)
+    print("integration: semua ok")
+
+if __name__ == "__main__":
+    main()
