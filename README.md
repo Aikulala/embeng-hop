@@ -1,0 +1,122 @@
+# embeng-hop
+
+Tunnel UDP port-hopping custom, C11 dari nol. Bukan fork Hysteria/ZIVPN,
+tanpa OpenSSL/QUIC. Ringan: binary server/client ~116 KB (x86_64, -O2),
+single-threaded epoll, dependency cuma dua single-file yang di-vendor.
+
+## Cara kerja
+
+- **Wire zero-signature**: tiap paket = `[prefix opsional][nonce acak 24B]
+  [ciphertext][mac 16B]`. Header dalam (session id 64-bit, seq anti-replay,
+  tipe, panjang payload/padding) terenkripsi penuh XChaCha20-Poly1305
+  (Monocypher). Subkey arah client->server / server->client diturunkan
+  BLAKE2b keyed dari PSK statis 32 byte. Tidak ada magic bytes / version
+  byte polos. Mode `whitened` (default, ciphertext murni) atau
+  `mimic_prefix` (prefix pendek configurable, ikut terikat sebagai AD).
+- **Padding**: acak configurable (`pad = 0-64`), paket kecil di-bucketize
+  (192/256/384/512/640) biar distribusi ukuran tidak monoton.
+- **Anti-probing**: paket gagal AEAD / terlalu pendek = silent drop total,
+  nol balasan, log counter rate-limited (1x/menit).
+- **Anti-replay**: sliding window 128-bit per sesi per arah.
+- **Sesi** dikenali dari session id di dalam header terenkripsi, bukan
+  src ip:port. Alamat client di server hanya pindah setelah paket lolos
+  AEAD + anti-replay (aman dari hijack & NAT rebinding).
+- **TCP**: SOCKS5 CONNECT, multiplex stream_id 32-bit di atas KCP (ikcp,
+  nodelay configurable, MTU KCP 1100 di dalam datagram 1280).
+- **UDP**: SOCKS5 UDP ASSOCIATE, raw relay langsung di atas frame AEAD
+  (tanpa KCP, tidak ada double retransmission buat game/VoIP/STUN).
+- **Port hopping**: client hop port tujuan acak non-sekuensial di
+  20000-31999, trigger hybrid interval acak 15-45 dtk ATAU kuota byte
+  acak 2-8 MB. `rebind_local_port = true` (default) ganti socket lokal
+  make-before-break (socket lama hidup 3 dtk lagi). Tiap hop kirim ping
+  terenkripsi lewat port baru biar mapping sesi di server langsung pindah.
+- **Keepalive** hanya saat idle, interval acak 8-21 dtk.
+- Server listen 1 port internal **19443**; rentang eksternal
+  20000:31999/udp di-redirect nftables tabel terpisah `ip embeng_hop`.
+
+## Build
+
+```sh
+make            # embeng-hop-server + embeng-hop-client
+make test       # unit wire + integration (SOCKS TCP/UDP, hopping,
+                # probe silent-drop, multi-session, cleanup idle)
+make sanitize   # sama, dengan ASan+UBSan
+make android-client ANDROID_NDK_HOME=...   # client arm64 (Termux)
+```
+
+Catatan test lokal: integration test butuh redirect rentang hop ke 19443.
+Di CI dipasang aturan iptables di loopback. Di VM yang memblokir UDP
+loopback, test otomatis memakai `tests/udp_shim.so` (LD_PRELOAD, UDP
+dipetakan ke Unix datagram + redirect ditiru) — shim hanya buat test,
+tidak ikut binary rilis.
+
+## Pakai
+
+Server (VPS Debian bersih):
+
+```sh
+cat /etc/os-release; uname -m; ip -br a; ss -tulnp
+cat /proc/sys/net/ipv4/ip_local_port_range
+# pastikan firewall panel provider membuka UDP 20000-31999
+sudo sh deploy/install.sh ./embeng-hop-server
+systemctl status embeng-hop
+ss -ulnp | grep 19443
+nft list table ip embeng_hop
+# rollback: /usr/local/sbin/embeng-hop-rollback.sh
+```
+
+Install script: paket runtime minimal (nftables, openssl, iproute2,
+ca-certificates, curl — tanpa compiler/NDK), PSK digenerate
+`openssl rand -hex 32` ke `/etc/embeng-hop/server.conf` chmod 600,
+sysctl buffer UDP (+bbr kalau modul ada), nftables tabel terpisah
+persist via `/etc/nftables.d/`, systemd unit `Restart=always`,
+`NoNewPrivileges=true`, `LimitNOFILE=65536`. Tidak ada policy drop
+global; SSH tidak disentuh.
+
+Client:
+
+```sh
+./embeng-hop-client --server IP_VPS --psk <64hex> --socks 127.0.0.1:1080 -v
+# atau: ./embeng-hop-client --config client.conf   (lihat deploy/client.conf.example)
+```
+
+Lalu arahkan aplikasi ke SOCKS5 127.0.0.1:1080 (TCP + UDP ASSOCIATE).
+
+## APK (scaffold)
+
+`android/` = proyek Gradle (Java, tanpa AndroidX), UI isi server+PSK,
+engine C jalan in-process via JNI (`libhopjni.so`), SOCKS5 lokal.
+CI membangun client arm64 + JNI + APK debug. Versi tampil di UI:
+0.1.0-hop1.
+
+**Belum jadi**: mode VPN/TUN. `HopVpnService` baru scaffold +
+`protect()` callback sudah ter-wire ke native; jembatan TUN->SOCKS5
+(hev-socks5-tunnel) belum di-vendor, jadi TUN sengaja belum
+di-establish. APK belum pernah dites di HP.
+
+## Batasan jujur
+
+- PSK statis: tidak ada forward secrecy; PSK bocor = semua sesi bisa
+  didekripsi/dipalsukan. Rotasi PSK = ganti config dua sisi.
+- Resolve domain target di server sinkron (getaddrinfo) — DNS lambat
+  bisa menahan event loop sesaat. Domain UDP memakai hasil resolve
+  pertama; domain TCP mencoba semua alamat (fallback async).
+- SOCKS CONNECT dibalas sukses optimistis sebelum target benar-benar
+  terhubung; kalau target gagal, stream ditutup server.
+- Packet pacing/jitter burst belum ada; yang ada jitter keepalive +
+  hop. Padding bucket hanya untuk paket < 200 byte.
+- Satu PSK = semua client setara; belum ada akun/per-user limit.
+
+## Struktur
+
+```
+src/hop_wire.c     AEAD seal/open, replay window, padding, PSK
+src/hop_engine.c   epoll engine client+server, SOCKS5, KCP mux, hopping
+src/hop_config.c   config file key=value + CLI
+src/main.c         entry (default mode dari -DHOP_DEFAULT_SERVER)
+third_party/       monocypher + ikcp (lihat third_party/README.md)
+tests/             test_wire.c, integration.py, udp_shim.c (test lokal)
+deploy/            install.sh, systemd unit, nftables, sysctl, rollback
+android/           APK scaffold + JNI
+.github/workflows/ build linux+test+sanitizer, android client+APK
+```

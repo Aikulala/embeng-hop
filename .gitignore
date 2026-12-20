@@ -1,0 +1,10 @@
+build/
+embeng-hop-server
+embeng-hop-client
+embeng-hop-client-android-arm64
+tests/test_wire
+tests/udp_shim.so
+android/app/build/
+android/app/src/main/jniLibs/
+android/.gradle/
+*.apk
