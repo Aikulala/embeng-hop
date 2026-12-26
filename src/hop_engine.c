@@ -92,7 +92,7 @@ typedef struct dns_req {
     struct addrinfo *res; int err;
     struct dns_req *next;
 } dns_req_t;
-enum { PACE_RATE_BPS = 2000000, PACE_BURST_BYTES = 8192, PACE_QUEUE_MAX = 1024 }; typedef struct pace_pkt { uint8_t pkt[HOP_MAX_DATAGRAM]; int len; uint8_t type; struct sockaddr_storage dst; socklen_t dl; struct pace_pkt *next; } pace_pkt_t; struct engine {
+enum { PACE_RATE_BPS = 500000, PACE_BURST_BYTES = 1400, PACE_QUEUE_MAX = 1024 }; typedef struct pace_pkt { uint8_t pkt[HOP_MAX_DATAGRAM]; int len; uint8_t type; struct sockaddr_storage dst; socklen_t dl; struct pace_pkt *next; } pace_pkt_t; struct engine {
     const hop_config *cfg;
     hop_wire_cfg wire;
     int ep;
