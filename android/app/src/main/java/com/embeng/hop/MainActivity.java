@@ -309,7 +309,7 @@ public class MainActivity extends Activity {
 
     private void refreshState() {
         boolean running = HopVpnService.running || HopSocksService.running;
-        if ((starting || running) && HopLog.lastState().contains("sesi terhubung")) {
+        if ((starting || running) && false) {
             if (connectedAt == 0) connectedAt = System.currentTimeMillis();
         }
         if (starting) {
