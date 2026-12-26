@@ -48,7 +48,7 @@ public class MainActivity extends Activity {
     private boolean pingTimedOut;
     private boolean pingInFlight;
     private long startAt, connectedAt, lastPingAt;
-    private boolean pendingVpnMode;
+    private boolean pendingVpnMode; private volatile String lastStartError;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ArrayList<String> pingLines = new ArrayList<>();
     private final Runnable ticker = new Runnable() {
@@ -449,7 +449,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private boolean startServiceFirst(boolean vpnMode, int socksPort) { Intent first = new Intent(this, vpnMode ? HopVpnService.class : HopSocksService.class); first.putExtra("socksPort", socksPort); ui.post(() -> startService(first)); for (int i = 0; i < 50; i++) { if (vpnMode ? HopVpnService.running : HopSocksService.running) return true; try { Thread.sleep(100); } catch (InterruptedException e) { return false; } } return vpnMode ? HopVpnService.running : HopSocksService.running; } private void startEngine(boolean vpnMode) {
+    private boolean startServiceFirst(boolean vpnMode, int socksPort) { Intent first = new Intent(this, vpnMode ? HopVpnService.class : HopSocksService.class); first.putExtra("socksPort", socksPort); ui.post(() -> startService(first)); for (int i = 0; i < 50; i++) { if (vpnMode ? HopVpnService.running : HopSocksService.running) return true; try { Thread.sleep(100); } catch (InterruptedException e) { return false; } } return vpnMode ? HopVpnService.running : HopSocksService.running; } private boolean prepareVpn() { HopVpnService.lastError = null; Intent prep = new Intent(this, HopVpnService.class); prep.setAction(HopVpnService.ACTION_PREPARE); ui.post(() -> startService(prep)); for (int i = 0; i < 30; i++) { if (HopVpnService.prepared) return true; try { Thread.sleep(100); } catch (InterruptedException e) { return false; } } return HopVpnService.prepared; } private boolean waitSocksListen(int port) { for (int i = 0; i < 50; i++) { try (Socket s = new Socket()) { s.connect(new InetSocketAddress("127.0.0.1", port), 300); return true; } catch (Exception e) { try { Thread.sleep(100); } catch (InterruptedException ie) { return false; } } } return false; } private boolean establishVpn(int port) { Intent est = new Intent(this, HopVpnService.class); est.setAction(HopVpnService.ACTION_ESTABLISH); est.putExtra("socksPort", port); ui.post(() -> startService(est)); for (int i = 0; i < 50; i++) { if (HopVpnService.running) return true; if (HopVpnService.lastError != null) return false; try { Thread.sleep(100); } catch (InterruptedException e) { return false; } } return HopVpnService.running; } private void startEngine(boolean vpnMode) {
         starting = true;
         attemptFailed = false;
         startAt = System.currentTimeMillis();
@@ -462,7 +462,7 @@ public class MainActivity extends Activity {
         int mode = selectedMode();
         final int socksPort = socksPort();
         new Thread(() -> {
-            boolean ok = false; if (!startServiceFirst(vpnMode, socksPort)) { ui.post(() -> { starting = false; attemptFailed = true; addPingLine("Ping: Timeout"); toast("Failed to start service"); refreshState(); }); return; }
+            boolean ok = false; lastStartError = null; if (vpnMode && !prepareVpn()) { ui.post(() -> { starting = false; attemptFailed = true; addPingLine("Ping: Timeout"); toast("Failed to start service"); refreshState(); }); return; }
             try {
                 File cfg = new File(getFilesDir(), "client.conf");
                 StringBuilder c = new StringBuilder();
@@ -484,7 +484,7 @@ public class MainActivity extends Activity {
                 try (FileWriter w = new FileWriter(cfg)) {
                     w.write(c.toString());
                 }
-                ok = HopNative.start(cfg.getAbsolutePath());
+                ok = HopNative.start(cfg.getAbsolutePath()); if (ok && !waitSocksListen(socksPort)) { ok = false; lastStartError = "SOCKS tidak listen di port " + socksPort; } if (ok && vpnMode && !establishVpn(socksPort)) { ok = false; lastStartError = HopVpnService.lastError != null ? HopVpnService.lastError : "VPN establish gagal"; } if (ok && !vpnMode) { Intent socksSvc = new Intent(this, HopSocksService.class); socksSvc.putExtra("socksPort", socksPort); ui.post(() -> startService(socksSvc)); } if (!ok) HopNative.stop();
             } catch (Exception e) {
                 HopLog.add("start error: " + e.getMessage());
             }
@@ -494,7 +494,7 @@ public class MainActivity extends Activity {
                 if (!started) {
                     attemptFailed = true;
                     addPingLine("Ping: Timeout");
-                    toast("Failed to start engine");
+                    addPingLine("Error: " + (lastStartError != null ? lastStartError : "engine gagal start")); toast("Failed to start engine");
                     refreshState();
                     return;
                 }
