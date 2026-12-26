@@ -92,7 +92,7 @@ typedef struct dns_req {
     struct addrinfo *res; int err;
     struct dns_req *next;
 } dns_req_t;
-struct engine {
+enum { PACE_RATE_BPS = 2000000, PACE_BURST_BYTES = 8192, PACE_QUEUE_MAX = 1024 }; typedef struct pace_pkt { uint8_t pkt[HOP_MAX_DATAGRAM]; int len; uint8_t type; struct sockaddr_storage dst; socklen_t dl; struct pace_pkt *next; } pace_pkt_t; struct engine {
     const hop_config *cfg;
     hop_wire_cfg wire;
     int ep;
@@ -115,7 +115,7 @@ struct engine {
     uint64_t last_rx_ms;    /* client: paket AEAD valid terakhir */
     /* deferred free: objek mati di batch ini, free di akhir batch */
     void *graveyard[512]; int grave_n;
-    /* resolver worker (server): getaddrinfo di luar thread epoll */
+    pace_pkt_t *pace_head, *pace_tail;     int pace_len;     double pace_tokens;     uint64_t pace_last_ms;     /* resolver worker (server): getaddrinfo di luar thread epoll */
     pthread_t dns_threads[4]; int dns_started;
     pthread_mutex_t dns_mu; pthread_cond_t dns_cond;
     dns_req_t *dns_queue, *dns_q_tail; int dns_q_len;
@@ -379,7 +379,7 @@ static void note_tx_err(engine_t *e, const char *reason, int err,
                    e->cfg->is_server ? e->cfg->listen_port : e->dest_port);
     }
 }
-static void send_wire(engine_t *e, session_t *s, uint8_t type,
+static void pace_refill(engine_t *e) {     uint64_t t = now_ms();     if (!e->pace_last_ms) { e->pace_tokens = PACE_BURST_BYTES; e->pace_last_ms = t; return; }     if (t > e->pace_last_ms) {         e->pace_tokens += (double)(t - e->pace_last_ms) * PACE_RATE_BPS / 1000.0;         if (e->pace_tokens > PACE_BURST_BYTES) e->pace_tokens = PACE_BURST_BYTES;         e->pace_last_ms = t;     } } static void pace_send_one(engine_t *e, const uint8_t *pkt, int n, uint8_t type,                           const struct sockaddr_storage *dst, socklen_t dl) {     ssize_t r = sendto(e->cur_sock->fd, pkt, (size_t)n, 0, (const struct sockaddr *)dst, dl);     if (r != n) { note_tx_err(e, "sendto", errno, type, (size_t)n); return; }     e->last_tx_ms = now_ms();     e->bytes_since_hop += (uint64_t)n;     e->udp_tx++;     (void)type; } static void pace_drain(engine_t *e) {     pace_refill(e);     while (e->pace_head && e->pace_tokens >= (double)e->pace_head->len) {         pace_pkt_t *p = e->pace_head;         e->pace_head = p->next;         if (!e->pace_head) e->pace_tail = NULL;         e->pace_len--;         e->pace_tokens -= (double)p->len;         pace_send_one(e, p->pkt, p->len, p->type, &p->dst, p->dl);         free(p);     } } static void send_wire(engine_t *e, session_t *s, uint8_t type,
                       const uint8_t *payload, size_t len){
     uint8_t pkt[HOP_MAX_DATAGRAM];
     errno = 0;
@@ -394,15 +394,7 @@ static void send_wire(engine_t *e, session_t *s, uint8_t type,
         dst = (void*)&e->server_addr; dl = e->server_len;
     }
     if(!e->cur_sock){ note_tx_err(e, "no_socket", 0, type, len); return; }
-    ssize_t sent = sendto(e->cur_sock->fd, pkt, (size_t)n, 0, dst, dl);
-    if(sent == n){
-        e->udp_tx++;
-        e->last_tx_ms = now_ms();
-        e->bytes_since_hop += sent;
-    } else {
-        int err = sent < 0 ? errno : EIO;
-        note_tx_err(e, "sendto", err, type, (size_t)n);
-    }
+    pace_refill(e); if(!e->pace_head && e->pace_tokens >= (double)n){ e->pace_tokens -= (double)n; pace_send_one(e, pkt, n, type, (const struct sockaddr_storage*)dst, dl); return; } if(e->pace_len >= PACE_QUEUE_MAX){ note_tx_err(e,"pace_queue_full",ENOBUFS,type,(size_t)n); return; } pace_pkt_t *pp = malloc(sizeof(*pp)); if(!pp){ note_tx_err(e,"pace_oom",ENOMEM,type,(size_t)n); return; } memcpy(pp->pkt, pkt, (size_t)n); pp->len = n; pp->type = type; memset(&pp->dst, 0, sizeof pp->dst); memcpy(&pp->dst, dst, dl); pp->dl = dl; pp->next = NULL; if(e->pace_tail) e->pace_tail->next = pp; else e->pace_head = pp; e->pace_tail = pp; e->pace_len++; return;
 }
 static int kcp_output(const char *buf, int len, ikcpcb *kcp, void *user){
     (void)kcp;
@@ -1438,7 +1430,7 @@ static void rotate_client_session(engine_t *e){
  * tidur sampai 1000 ms, bukan polling 5 ms. */
 static int epoll_timeout_ms(engine_t *e){
     uint64_t t = now_ms();
-    uint64_t best = t + 1000;
+    uint64_t best = t + 1000; if (e->pace_head && t + 1 < best) best = t + 1;
     for(session_t *s = e->sessions; s; s = s->next){
         if(s->kcp && (ikcp_waitsnd(s->kcp) > 0 || s->kcp->ackcount > 0)){
             IUINT32 next = ikcp_check(s->kcp, (IUINT32)t);
@@ -1468,7 +1460,7 @@ static int epoll_timeout_ms(engine_t *e){
 }
 static void hello_retry(engine_t *e){ if(!e->client_sess || e->client_sess->seen_reply || e->hello_tries >= 30) return; uint64_t t = now_ms(); if(e->next_hello_ms == 0){ e->next_hello_ms = t + (uint64_t)rand_range_or(300, 500, 400); return; } if(t < e->next_hello_ms) return; uint8_t ts[8]; uint64_t tt = t; for(int i = 7; i >= 0; i--){ ts[i] = (uint8_t)tt; tt = tt / 256; }send_wire(e, e->client_sess, HOP_PKT_PING, ts, sizeof ts); e->hello_tries++; e->next_hello_ms = t + (uint64_t)rand_range_or(300, 500, 400); } static void tick(engine_t *e){
     uint64_t t = now_ms();
-    /* KCP update + drain + flow-control pause */
+    pace_drain(e); /* KCP update + drain + flow-control pause */
     for(session_t *s = e->sessions; s; s = s->next){
         ikcp_update(s->kcp, (IUINT32)t);
         drain_kcp(e, s);
@@ -1671,7 +1663,7 @@ int hop_run(const hop_config *cfg){
     }
     fprintf(stderr, "[hop] stop auth_fail=%lu\n", e.auth_fail);
     dns_stop(&e);
-    while(e.sessions) free_session(&e, e.sessions);
+    while(e.pace_head){ pace_pkt_t *pp = e.pace_head; e.pace_head = pp->next; free(pp); } while(e.sessions) free_session(&e, e.sessions);
     flush_graveyard(&e);
     while(e.socks){
         udpsock_t *us = e.socks; e.socks = us->next;
