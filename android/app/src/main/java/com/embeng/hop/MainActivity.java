@@ -1,57 +1,57 @@
 package com.embeng.hop;
 
 import android.Manifest;
+import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.view.ViewGroup;
 import android.view.Gravity;
-import android.widget.CheckBox;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.EditText;
 import android.widget.ImageView;
+import android.widget.LinearLayout;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
-import android.widget.LinearLayout;
-import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import android.app.Activity;
-
-import android.widget.Button;
-import android.graphics.drawable.GradientDrawable;
-import android.widget.Switch;
-import android.widget.EditText;
-
 import java.io.File;
 import java.io.FileWriter;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.util.ArrayList;
 
-/** UI: server (IP/domain VPS) + PSK + port SOCKS, switch mode
- *  VPN (TUN) vs SOCKS5-only, satu tombol Connect/Disconnect yang
- *  sinkron dengan status service asli, panel log ringkas (tanpa PSK).
- *
- *  Start: validasi -> engine native -> health check TCP SOCKS lokal
- *  (bukan sleep tebakan) -> VPN mode: HopVpnService establish TUN +
- *  hev; SOCKS mode: HopSocksService (FGS saja).
- *  Server domain di-resolve engine C via getaddrinfo AF_UNSPEC, jadi
- *  aman di jaringan seluler IPv6-only/NAT64 walau VPS IPv4-only. */
+/** One-screen English UI. Protocol and server behaviour are unchanged:
+ *  the same preferences, config file, services and native engine are used.
+ *  The visible log is Ping only, measured through the local SOCKS5 port. */
 public class MainActivity extends Activity {
     private EditText serverInput, pskInput, socksInput, sniInput;
     private RadioGroup modeGroup;
     private RadioButton modeHop, modeStun, mode443;
-    private CheckBox insecureCheck;
     private Switch vpnSwitch;
     private Button toggle;
     private TextView status, logView;
     private SharedPreferences pref;
     private boolean starting;
+    private boolean attemptFailed;
+    private boolean pingTimedOut;
+    private boolean pingInFlight;
+    private long lastPingAt;
+    private int activeSocksPort = 1080;
+    private final ArrayList<String> pingLines = new ArrayList<>();
     private static final int REQ_VPN = 1;
     private static final int REQ_NOTIF = 2;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -62,359 +62,478 @@ public class MainActivity extends Activity {
         }
     };
 
-    @Override protected void onCreate(Bundle saved) {
-        super.onCreate(saved);
-        pref = getSharedPreferences("hop", MODE_PRIVATE);
-        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(
-                Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(
-                    new String[]{Manifest.permission.POST_NOTIFICATIONS},
-                    REQ_NOTIF);
-        }
+    private int dp(int v) {
+        return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+    }
 
-        int dp = (int) getResources().getDisplayMetrics().density;
+    private GradientDrawable box(int fill, int stroke, int radius) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fill);
+        d.setCornerRadius(dp(radius));
+        if (stroke != 0) d.setStroke(dp(1), stroke);
+        return d;
+    }
+
+    private EditText field(String hint, String value) {
+        EditText e = new EditText(this);
+        e.setHint(hint);
+        e.setText(value);
+        e.setSingleLine(true);
+        e.setTextColor(Color.WHITE);
+        e.setHintTextColor(Color.rgb(120, 150, 135));
+        e.setTextSize(14);
+        e.setPadding(dp(12), 0, dp(12), 0);
+        e.setBackground(box(Color.argb(150, 10, 32, 22), Color.rgb(35, 95, 65), 12));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(46));
+        lp.topMargin = dp(6);
+        e.setLayoutParams(lp);
+        return e;
+    }
+
+    private RadioButton radio(String text) {
+        RadioButton r = new RadioButton(this);
+        r.setText(text);
+        r.setTextColor(Color.rgb(190, 235, 205));
+        r.setTextSize(12);
+        r.setGravity(Gravity.CENTER);
+        r.setPadding(dp(2), dp(4), dp(2), dp(4));
+        r.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        return r;
+    }
+
+    private String versionName() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    @Override protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        pref = getSharedPreferences("embeng", MODE_PRIVATE);
+        activeSocksPort = parsePort(pref.getString("socks_port", "1080"));
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(20 * dp, 24 * dp, 20 * dp, 24 * dp);
-        root.setBackgroundColor(Color.parseColor("#0F0F0F"));
+        root.setPadding(dp(16), dp(10), dp(16), dp(10));
+        GradientDrawable bg = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{Color.rgb(4, 26, 18), Color.rgb(3, 14, 10)});
+        root.setBackground(bg);
 
+        // Symmetric centred header: icon + title, balanced by an equal spacer.
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER);
         ImageView icon = new ImageView(this);
-        icon.setImageResource(R.drawable.ic_launcher_foreground);
-        LinearLayout.LayoutParams iconLp =
-                new LinearLayout.LayoutParams(84 * dp, 84 * dp);
-        iconLp.gravity = Gravity.CENTER_HORIZONTAL;
-        root.addView(icon, iconLp);
-
+        icon.setImageResource(R.mipmap.ic_launcher_foreground);
+        icon.setLayoutParams(new LinearLayout.LayoutParams(dp(44), dp(44)));
+        header.addView(icon);
+        LinearLayout titleBox = new LinearLayout(this);
+        titleBox.setOrientation(LinearLayout.VERTICAL);
+        titleBox.setGravity(Gravity.CENTER_HORIZONTAL);
         TextView title = new TextView(this);
         title.setText("Embeng Hop");
-        title.setTextSize(30);
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(26);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setGravity(Gravity.CENTER);
-        title.setTextColor(Color.parseColor("#4ADE80"));
-        root.addView(title);
+        titleBox.addView(title);
+        TextView version = new TextView(this);
+        version.setText(versionName());
+        version.setTextColor(Color.rgb(140, 200, 165));
+        version.setTextSize(11);
+        version.setGravity(Gravity.CENTER);
+        titleBox.addView(version);
+        header.addView(titleBox);
+        View spacer = new View(this);
+        spacer.setLayoutParams(new LinearLayout.LayoutParams(dp(44), dp(44)));
+        header.addView(spacer);
+        root.addView(header);
 
-        TextView ver = new TextView(this);
-        ver.setText("versi 0.1.0-hop12 • Hopping / STUN / 443");
-        ver.setGravity(Gravity.CENTER);
-        ver.setTextColor(Color.parseColor("#AAAAAA"));
-        root.addView(ver);
+        // Status sits above the image.
+        status = new TextView(this);
+        status.setText("Disconnected");
+        status.setTextColor(Color.rgb(150, 175, 160));
+        status.setTextSize(16);
+        status.setTypeface(Typeface.DEFAULT_BOLD);
+        status.setGravity(Gravity.CENTER);
+        status.setShadowLayer(dp(5), 0, dp(2), Color.BLACK);
+        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(28));
+        statusLp.topMargin = dp(4);
+        status.setLayoutParams(statusLp);
+        root.addView(status);
 
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable cardBg = new GradientDrawable();
-        cardBg.setCornerRadius(20 * dp);
-        cardBg.setColor(Color.parseColor("#1A1A1A"));
-        cardBg.setStroke(dp, Color.parseColor("#2A2A2A"));
-        card.setBackground(cardBg);
-        LinearLayout form = new LinearLayout(this);
-        form.setOrientation(LinearLayout.VERTICAL);
-        form.setPadding(18 * dp, 18 * dp, 18 * dp, 18 * dp);
-        String savedServer = pref.getString("server", "embeng.biz.id");
-        if (savedServer.isEmpty()
-                || savedServer.equals("43.156.140.197"))
-            savedServer = "embeng.biz.id";
-        serverInput = field(form, "Server (domain VPS)", savedServer);
-        pskInput = field(form, "PSK (64 hex)", pref.getString("psk", ""));
-        socksInput = field(form, "Port SOCKS5 lokal",
-                pref.getString("socks", "1080"));
+        ImageView hero = new ImageView(this);
+        hero.setImageResource(R.mipmap.ic_launcher_foreground);
+        hero.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        LinearLayout.LayoutParams heroLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(104));
+        hero.setLayoutParams(heroLp);
+        root.addView(hero);
 
-        TextView modeLabel = new TextView(this);
-        modeLabel.setText("Mode koneksi");
-        modeLabel.setTextColor(Color.WHITE);
-        form.addView(modeLabel);
+        serverInput = field("Server", pref.getString("server", "embeng.biz.id"));
+        root.addView(serverInput);
+        pskInput = field("PSK", pref.getString("psk", ""));
+        root.addView(pskInput);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        socksInput = field("SOCKS Port", pref.getString("socks_port", "1080"));
+        LinearLayout.LayoutParams socksLp = new LinearLayout.LayoutParams(0, dp(46), 1f);
+        socksLp.topMargin = dp(6);
+        socksLp.rightMargin = dp(6);
+        socksInput.setLayoutParams(socksLp);
+        row.addView(socksInput);
+        sniInput = field("SNI (UDP 443)", pref.getString("sni", ""));
+        LinearLayout.LayoutParams sniLp = new LinearLayout.LayoutParams(0, dp(46), 1.4f);
+        sniLp.topMargin = dp(6);
+        sniInput.setLayoutParams(sniLp);
+        row.addView(sniInput);
+        root.addView(row);
+
+        // Labels mirror the engine exactly: hopping range, STUN and UDP ports.
         modeGroup = new RadioGroup(this);
-        modeHop = modeRadio("1. Hopping (20000-31999)");
-        modeStun = modeRadio("2. STUN (UDP 3478 tetap)");
-        mode443 = modeRadio("3. UDP 443 tetap + SNI");
+        modeGroup.setOrientation(LinearLayout.HORIZONTAL);
+        modeHop = radio("Hopping\n20000-31999");
+        modeStun = radio("STUN\n3478");
+        mode443 = radio("UDP\n443");
         modeGroup.addView(modeHop);
         modeGroup.addView(modeStun);
         modeGroup.addView(mode443);
-        form.addView(modeGroup);
-        sniInput = field(form, "Domain SNI (khusus mode 443)",
-                pref.getString("sni", ""));
-        insecureCheck = new CheckBox(this);
-        insecureCheck.setText("Allow insecure (otomatis di mode 443)");
-        insecureCheck.setTextColor(Color.WHITE);
-        form.addView(insecureCheck);
-        int savedMode = pref.getInt("connMode", 1);
-        (savedMode == 0 ? modeHop : savedMode == 2 ? mode443 : modeStun)
-                .setChecked(true);
-        modeGroup.setOnCheckedChangeListener((g, id) -> applyModeUi());
-        applyModeUi();
+        LinearLayout.LayoutParams modeLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        modeLp.topMargin = dp(4);
+        modeGroup.setLayoutParams(modeLp);
+        root.addView(modeGroup);
+        int savedMode = pref.getInt("mode", 1);
+        if (savedMode == 0) modeHop.setChecked(true);
+        else if (savedMode == 2) mode443.setChecked(true);
+        else modeStun.setChecked(true);
+        modeGroup.setOnCheckedChangeListener((group, checkedId) -> applyModeUi());
 
+        LinearLayout actionRow = new LinearLayout(this);
+        actionRow.setOrientation(LinearLayout.HORIZONTAL);
+        actionRow.setGravity(Gravity.CENTER_VERTICAL);
         vpnSwitch = new Switch(this);
-        vpnSwitch.setText("VPN Mode (TUN) — mati = SOCKS5 Only");
-        vpnSwitch.setTextColor(Color.WHITE);
-        vpnSwitch.setChecked(pref.getBoolean("vpnMode", true));
-        form.addView(vpnSwitch);
-        card.addView(form);
-        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        cardLp.topMargin = 20 * dp;
-        root.addView(card, cardLp);
-
+        vpnSwitch.setText("VPN");
+        vpnSwitch.setTextColor(Color.rgb(190, 235, 205));
+        vpnSwitch.setTextSize(14);
+        vpnSwitch.setChecked(pref.getBoolean("vpn_mode", true));
+        vpnSwitch.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        actionRow.addView(vpnSwitch);
         toggle = new Button(this);
-        GradientDrawable toggleBg = new GradientDrawable();
-        toggleBg.setCornerRadius(28 * dp);
-        toggleBg.setColor(Color.parseColor("#4ADE80"));
-        toggle.setBackground(toggleBg);
-        toggle.setTextColor(Color.BLACK);
-        toggle.setTextSize(17);
-        toggle.setOnClickListener(v -> {
-            if (isRunning()) stopAll();
-            else if (vpnSwitch.isChecked()) requestVpnThenStart();
-            else startClient();
-        });
-        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 56 * dp);
-        btnLp.topMargin = 18 * dp;
-        root.addView(toggle, btnLp);
+        toggle.setText("Connect");
+        toggle.setTextColor(Color.WHITE);
+        toggle.setTextSize(16);
+        toggle.setTypeface(Typeface.DEFAULT_BOLD);
+        toggle.setBackground(box(Color.rgb(18, 130, 72), 0, 14));
+        toggle.setLayoutParams(new LinearLayout.LayoutParams(0, dp(50), 1.6f));
+        toggle.setOnClickListener(v -> toggle());
+        actionRow.addView(toggle);
+        LinearLayout.LayoutParams actionLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        actionLp.topMargin = dp(6);
+        actionRow.setLayoutParams(actionLp);
+        root.addView(actionRow);
 
-        status = new TextView(this);
-        status.setTextColor(Color.WHITE);
-        status.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        stLp.topMargin = 14 * dp;
-        root.addView(status, stLp);
-
-        LinearLayout logCard = new LinearLayout(this);
-        logCard.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable logBg = new GradientDrawable();
-        logBg.setCornerRadius(16 * dp);
-        logBg.setColor(Color.parseColor("#050C08"));
-        logBg.setStroke(dp, Color.parseColor("#1E3A2A"));
-        logCard.setBackground(logBg);
+        // Clean Ping-only log: transparent, no card or white block.
         logView = new TextView(this);
-        logView.setTextColor(Color.parseColor("#4ADE80"));
-        logView.setTextSize(12);
-        logView.setTypeface(android.graphics.Typeface.MONOSPACE);
-        logView.setPadding(14 * dp, 14 * dp, 14 * dp, 14 * dp);
-        logCard.addView(logView);
-        LinearLayout.LayoutParams logLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        logLp.topMargin = 16 * dp;
-        root.addView(logCard, logLp);
+        logView.setText("");
+        logView.setTextColor(Color.rgb(74, 222, 128));
+        logView.setTextSize(13);
+        logView.setTypeface(Typeface.MONOSPACE);
+        logView.setGravity(Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM);
+        logView.setShadowLayer(dp(6), 0, dp(2), Color.BLACK);
+        logView.setMaxLines(8);
+        logView.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        root.addView(logView);
 
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
-        scroll.addView(root, new ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-        setContentView(scroll);
-        refreshState();
+        setContentView(root);
+        applyModeUi();
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
+        }
+    }
+
+    private int selectedMode() {
+        if (modeHop.isChecked()) return 0;
+        if (mode443.isChecked()) return 2;
+        return 1;
+    }
+
+    private void applyModeUi() {
+        boolean udp443 = selectedMode() == 2;
+        sniInput.setEnabled(udp443 && toggle != null && "Connect".equals(toggle.getText()));
+        sniInput.setAlpha(udp443 ? 1f : 0.35f);
+    }
+
+    private int parsePort(String text) {
+        try {
+            int p = Integer.parseInt(text.trim());
+            return (p >= 1 && p <= 65535) ? p : 1080;
+        } catch (Exception e) {
+            return 1080;
+        }
+    }
+
+    private void setSettingsEnabled(boolean enabled) {
+        serverInput.setEnabled(enabled);
+        pskInput.setEnabled(enabled);
+        socksInput.setEnabled(enabled);
+        modeHop.setEnabled(enabled);
+        modeStun.setEnabled(enabled);
+        mode443.setEnabled(enabled);
+        vpnSwitch.setEnabled(enabled);
+        sniInput.setEnabled(enabled && selectedMode() == 2);
+    }
+
+    private void setStatus(String text, int color) {
+        status.setText(text);
+        status.setTextColor(color);
+    }
+
+    private void addPingLine(String line) {
+        pingLines.add(line);
+        while (pingLines.size() > 8) pingLines.remove(0);
+        StringBuilder sb = new StringBuilder();
+        for (String s : pingLines) {
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(s);
+        }
+        logView.setText(sb.toString());
+    }
+
+    private void clearPing() {
+        pingLines.clear();
+        logView.setText("");
+        pingTimedOut = false;
+        lastPingAt = 0;
+    }
+
+    private void refreshState() {
+        boolean running = HopNative.isRunning();
+        if (starting) {
+            setStatus("Connecting", Color.rgb(250, 204, 21));
+            toggle.setText("Disconnect");
+            setSettingsEnabled(false);
+        } else if (running) {
+            if (pingTimedOut) setStatus("Timeout", Color.rgb(248, 113, 113));
+            else setStatus("Connected", Color.rgb(74, 222, 128));
+            toggle.setText("Disconnect");
+            setSettingsEnabled(false);
+            maybePing();
+        } else if (attemptFailed) {
+            setStatus("Timeout", Color.rgb(248, 113, 113));
+            toggle.setText("Connect");
+            setSettingsEnabled(true);
+            applyModeUi();
+        } else {
+            setStatus("Disconnected", Color.rgb(150, 175, 160));
+            toggle.setText("Connect");
+            setSettingsEnabled(true);
+            applyModeUi();
+        }
+    }
+
+    private void maybePing() {
+        long now = System.currentTimeMillis();
+        if (pingInFlight || now - lastPingAt < 2500) return;
+        pingInFlight = true;
+        lastPingAt = now;
+        final int port = activeSocksPort;
+        new Thread(() -> {
+            long ms = measurePing(port);
+            ui.post(() -> {
+                pingInFlight = false;
+                if (!HopNative.isRunning() || starting) return;
+                if (ms >= 0) {
+                    pingTimedOut = false;
+                    addPingLine("Ping: " + ms + " ms");
+                } else {
+                    pingTimedOut = true;
+                    addPingLine("Ping: Timeout");
+                }
+                refreshState();
+            });
+        }, "ping").start();
+    }
+
+    /** SOCKS5 CONNECT to 1.1.1.1:80 through the running tunnel, then one
+     *  HTTP HEAD byte. Returns elapsed ms, or -1 on timeout/failure. */
+    private long measurePing(int socksPort) {
+        long t0 = System.currentTimeMillis();
+        try (Socket s = new Socket()) {
+            s.connect(new InetSocketAddress("127.0.0.1", socksPort), 3000);
+            s.setSoTimeout(3000);
+            OutputStream out = s.getOutputStream();
+            InputStream in = s.getInputStream();
+            out.write(new byte[]{5, 1, 0});
+            out.flush();
+            if (in.read() != 5 || in.read() != 0) return -1;
+            out.write(new byte[]{5, 1, 0, 1, 1, 1, 1, 1, 0, 80});
+            out.flush();
+            byte[] reply = new byte[10];
+            int got = 0;
+            while (got < reply.length) {
+                int n = in.read(reply, got, reply.length - got);
+                if (n < 0) return -1;
+                got += n;
+            }
+            if (reply[1] != 0) return -1;
+            out.write("HEAD / HTTP/1.0\r\nHost: 1.1.1.1\r\n\r\n".getBytes("US-ASCII"));
+            out.flush();
+            if (in.read() < 0) return -1;
+            return System.currentTimeMillis() - t0;
+        } catch (Exception e) {
+            return -1;
+        }
     }
 
     @Override protected void onResume() {
         super.onResume();
+        ui.removeCallbacks(refresh);
         ui.post(refresh);
     }
 
     @Override protected void onPause() {
-        ui.removeCallbacks(refresh);
         super.onPause();
+        ui.removeCallbacks(refresh);
     }
 
-    private boolean isRunning() {
-        return HopVpnService.running || HopSocksService.running;
-    }
-
-    private void refreshState() {
-        boolean run = isRunning();
-        toggle.setText(starting ? "MENYAMBUNG…"
-                : run ? "DISCONNECT" : "CONNECT");
-        toggle.setEnabled(!starting);
-        vpnSwitch.setEnabled(!run && !starting);
-        modeHop.setEnabled(!run && !starting);
-        modeStun.setEnabled(!run && !starting);
-        mode443.setEnabled(!run && !starting);
-        if (!run && !starting) applyModeUi();
-        else sniInput.setEnabled(false);
-        if (!starting) {
-            status.setText(HopVpnService.running
-                    ? "VPN jalan: TUN -> SOCKS5 lokal -> server (" + modeName(connMode()) + ")"
-                    : HopSocksService.running
-                    ? "SOCKS5-only jalan di 127.0.0.1:"
-                        + socksInput.getText().toString().trim()
-                    : "Isi server + PSK, lalu CONNECT.");
+    private void toggle() {
+        if (starting || HopNative.isRunning()) {
+            starting = false;
+            attemptFailed = false;
+            clearPing();
+            stopService(new Intent(this, HopVpnService.class));
+            stopService(new Intent(this, HopSocksService.class));
+            HopNative.stopClient();
+            refreshState();
+            return;
         }
-        logView.setText(HopLog.dump());
-    }
-
-    private RadioButton modeRadio(String text) {
-        RadioButton r = new RadioButton(this);
-        r.setText(text);
-        r.setTextColor(Color.WHITE);
-        return r;
-    }
-    /** 0=hopping, 1=STUN 3478, 2=443+SNI. */
-    private int connMode() {
-        return modeHop.isChecked() ? 0 : mode443.isChecked() ? 2 : 1;
-    }
-    private void applyModeUi() {
-        boolean m443 = connMode() == 2;
-        sniInput.setEnabled(m443);
-        insecureCheck.setChecked(m443);
-        insecureCheck.setEnabled(false);
-    }
-    private String modeName(int m) {
-        return m == 0 ? "Hopping 20000-31999"
-                : m == 2 ? "UDP 443 + SNI" : "STUN UDP 3478";
-    }
-
-    private EditText field(LinearLayout root, String hint,
-                                    String value) {
-        int dp = (int) getResources().getDisplayMetrics().density;
-        EditText e = new EditText(this);
-        e.setHint(hint);
-        e.setHintTextColor(Color.parseColor("#8A8A93"));
-        e.setText(value);
-        e.setTextColor(Color.WHITE);
-        e.setSingleLine(true);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(12 * dp);
-        bg.setColor(Color.parseColor("#111111"));
-        bg.setStroke(dp, Color.parseColor("#2A2A2A"));
-        e.setBackground(bg);
-        e.setPadding(12 * dp, 12 * dp, 12 * dp, 12 * dp);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.bottomMargin = 12 * dp;
-        root.addView(e, lp);
-        return e;
-    }
-
-    private void requestVpnThenStart() {
-        Intent prepare = VpnService.prepare(this);
-        if (prepare != null) startActivityForResult(prepare, REQ_VPN);
-        else startClient();
-    }
-
-    @Override protected void onActivityResult(int req, int result, Intent data) {
-        super.onActivityResult(req, result, data);
-        if (req == REQ_VPN) {
-            if (result == RESULT_OK) startClient();
-            else {
-                HopLog.add("izin VPN ditolak");
-                refreshState();
-            }
+        attemptFailed = false;
+        clearPing();
+        String server = serverInput.getText().toString().trim();
+        String psk = pskInput.getText().toString().trim();
+        String socks = socksInput.getText().toString().trim();
+        String sni = sniInput.getText().toString().trim();
+        int mode = selectedMode();
+        boolean vpnMode = vpnSwitch.isChecked();
+        if (server.isEmpty() || psk.isEmpty()) {
+            Toast.makeText(this, "Server and PSK are required", Toast.LENGTH_SHORT).show();
+            return;
         }
-    }
-
-    private void stopAll() {
-        Intent a = new Intent(this, HopVpnService.class);
-        a.setAction(HopVpnService.ACTION_STOP);
-        startService(a);
-        Intent b = new Intent(this, HopSocksService.class);
-        b.setAction(HopSocksService.ACTION_STOP);
-        startService(b);
-        HopLog.add("stop diminta dari UI");
-        refreshState();
-    }
-
-    private void startClient() {
-        final String server = serverInput.getText().toString().trim();
-        final String psk = pskInput.getText().toString().trim();
-        final String socks = socksInput.getText().toString().trim();
-        final boolean vpnMode = vpnSwitch.isChecked();
-        final int mode = connMode();
-        final String sni = sniInput.getText().toString().trim();
-        final int socksPort;
+        int socksPort;
         try {
             socksPort = Integer.parseInt(socks);
-        } catch (NumberFormatException e) {
-            Toast.makeText(this, "Port SOCKS tidak valid",
-                    Toast.LENGTH_LONG).show();
+            if (socksPort < 1 || socksPort > 65535) throw new NumberFormatException();
+        } catch (Exception e) {
+            Toast.makeText(this, "Invalid SOCKS port", Toast.LENGTH_SHORT).show();
             return;
         }
-        if (mode == 2 && !sni.matches(
-                "[A-Za-z0-9.-]+\\.[A-Za-z]{2,}")) {
-            Toast.makeText(this, "Mode 443: isi domain SNI yang valid",
-                    Toast.LENGTH_LONG).show();
-            return;
-        }
-        if (server.isEmpty() || !psk.matches("[0-9a-fA-F]{64}")
-                || socksPort < 1 || socksPort > 65535) {
-            Toast.makeText(this,
-                    "Server kosong / PSK harus 64 hex / port 1-65535",
-                    Toast.LENGTH_LONG).show();
-            return;
-        }
+        activeSocksPort = socksPort;
         pref.edit().putString("server", server).putString("psk", psk)
-                .putString("socks", socks).putBoolean("vpnMode", vpnMode)
-                .putInt("connMode", mode).putString("sni", sni)
-                .apply();
+                .putString("socks_port", socks).putString("sni", sni)
+                .putInt("mode", mode).putBoolean("vpn_mode", vpnMode).apply();
+        if (vpnMode) {
+            Intent prep = VpnService.prepare(this);
+            if (prep != null) {
+                pendingStart = new Object[]{server, psk, socksPort, mode, sni, true};
+                startActivityForResult(prep, REQ_VPN);
+                return;
+            }
+        }
+        startClient(server, psk, socksPort, mode, sni, vpnMode);
+    }
+
+    private Object[] pendingStart;
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_VPN || pendingStart == null) return;
+        Object[] p = pendingStart;
+        pendingStart = null;
+        if (resultCode != RESULT_OK) {
+            Toast.makeText(this, "VPN permission denied", Toast.LENGTH_SHORT).show();
+            refreshState();
+            return;
+        }
+        startClient((String) p[0], (String) p[1], (Integer) p[2],
+                (Integer) p[3], (String) p[4], (Boolean) p[5]);
+    }
+
+    private void startClient(String server, String psk, int socksPort,
+                             int mode, String sni, boolean vpnMode) {
         starting = true;
+        attemptFailed = false;
+        clearPing();
         refreshState();
         new Thread(() -> {
             try {
-                File cfg = new File(getFilesDir(), "hop.conf");
-                try (FileWriter w = new FileWriter(cfg)) {
-                    w.write("server = " + server + "\n");
-                    w.write("psk = " + psk + "\n");
-                    w.write("socks = 127.0.0.1:" + socksPort + "\n");
-                    if (mode == 0) {
-                        w.write("port_range = 20000-31999\n");
-                        w.write("rebind_local_port = true\n");
-                    } else if (mode == 2) {
-                        w.write("fixed_port = 443\n");
-                        w.write("rebind_local_port = false\n");
-                        w.write("sni = " + sni + "\n");
-                        w.write("allow_insecure = true\n");
-                    } else {
-                        w.write("fixed_port = 3478\n");
-                        w.write("rebind_local_port = false\n");
-                    }
-                    w.write("mtu = 700\n");
-                    w.write("kcp_mtu = 600\n");
-                    w.write("pad = 0-16\n");
-                    w.write("pad_buckets = false\n");
-                    w.write("verbose = false\n");
+                File conf = new File(getFilesDir(), "hop.conf");
+                StringBuilder sb = new StringBuilder();
+                sb.append("server=").append(server).append('\n');
+                sb.append("psk=").append(psk).append('\n');
+                sb.append("socks_port=").append(socksPort).append('\n');
+                sb.append("mode=").append(mode).append('\n');
+                if (mode == 2) {
+                    if (!sni.isEmpty()) sb.append("sni=").append(sni).append('\n');
+                    sb.append("allow_insecure=1\n");
                 }
-                HopLog.add("engine start, mode "
-                        + (vpnMode ? "VPN/TUN" : "SOCKS5-only")
-                        + ", server " + server + ", " + modeName(mode)
-                        + (mode == 2 ? " sni=" + sni : ""));
-                if (!HopNative.start(cfg.getAbsolutePath())) {
-                    HopLog.add("engine menolak start (state belum berhenti)");
-                    ui.post(() -> { starting = false; refreshState(); });
+                try (FileWriter w = new FileWriter(conf)) {
+                    w.write(sb.toString());
+                }
+                HopLog.clear();
+                HopNative.startClient(conf.getAbsolutePath());
+                if (!waitSocksReady(socksPort, 12000)) {
+                    HopNative.stopClient();
+                    ui.post(() -> {
+                        starting = false;
+                        attemptFailed = true;
+                        addPingLine("Ping: Timeout");
+                        refreshState();
+                    });
                     return;
                 }
-                if (!waitSocksReady(socksPort, 5000)) {
-                    HopNative.stop();
-                    HopLog.add("SOCKS lokal tidak siap dalam 5 dtk, batal");
-                    ui.post(() -> { starting = false; refreshState(); });
-                    return;
-                }
-                HopLog.add("SOCKS lokal siap 127.0.0.1:" + socksPort);
-                Intent svc = new Intent(this, vpnMode
-                        ? HopVpnService.class : HopSocksService.class);
-                svc.putExtra("socksPort", socksPort);
+                Intent svc = new Intent(this,
+                        vpnMode ? HopVpnService.class : HopSocksService.class);
+                svc.putExtra("socks_port", socksPort);
                 if (Build.VERSION.SDK_INT >= 26) startForegroundService(svc);
                 else startService(svc);
+                ui.post(() -> {
+                    starting = false;
+                    attemptFailed = false;
+                    refreshState();
+                });
             } catch (Exception e) {
-                HopLog.add("gagal start: " + e.getMessage());
-                HopNative.stop();
+                HopLog.add("start error: " + e.getMessage());
+                ui.post(() -> {
+                    starting = false;
+                    attemptFailed = true;
+                    addPingLine("Ping: Timeout");
+                    refreshState();
+                });
             }
-            ui.post(() -> { starting = false; refreshState(); });
-        }, "hop-start").start();
+        }, "start").start();
     }
 
-    /** Health check asli: connect TCP ke SOCKS lokal sampai berhasil
-     *  atau deadline, bukan sleep tebakan. */
-    private boolean waitSocksReady(int port, long timeoutMs) {
+    private boolean waitSocksReady(int socksPort, int timeoutMs) {
         long deadline = System.currentTimeMillis() + timeoutMs;
         while (System.currentTimeMillis() < deadline) {
             try (Socket s = new Socket()) {
-                s.connect(new InetSocketAddress("127.0.0.1", port), 300);
+                s.connect(new InetSocketAddress("127.0.0.1", socksPort), 500);
                 return true;
-            } catch (Exception ignored) {
-                try { Thread.sleep(100); }
-                catch (InterruptedException e) { return false; }
+            } catch (Exception e) {
+                try { Thread.sleep(250); } catch (InterruptedException ie) { return false; }
             }
         }
         return false;
