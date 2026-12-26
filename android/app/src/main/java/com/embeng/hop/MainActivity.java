@@ -38,7 +38,7 @@ public class MainActivity extends Activity {
     private static final int REQ_VPN = 7;
     private EditText serverInput, pskInput, socksInput, sniInput;
     private RadioGroup modeGroup;
-    private RadioButton modeHop, modeStun, mode443;
+    private RadioButton modeHop, modeStun, mode443, mode5683, mode51820;
     private Switch vpnSwitch;
     private Button toggleBtn;
     private TextView statusView, logView;
@@ -90,7 +90,7 @@ public class MainActivity extends Activity {
         RadioButton r = new RadioButton(this);
         r.setText(text);
         r.setTextColor(Color.rgb(190, 235, 205));
-        r.setTextSize(12);
+        r.setTextSize(11);
         r.setGravity(Gravity.CENTER);
         r.setPadding(dp(2), dp(4), dp(2), dp(4));
         r.setLayoutParams(new LinearLayout.LayoutParams(0,
@@ -196,7 +196,7 @@ public class MainActivity extends Activity {
         mode443 = radio("UDP\n443");
         modeGroup.addView(modeHop);
         modeGroup.addView(modeStun);
-        modeGroup.addView(mode443);
+        modeGroup.addView(mode443); modeGroup.addView(mode5683); modeGroup.addView(mode51820);
         LinearLayout.LayoutParams modeLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         modeLp.topMargin = dp(4);
@@ -204,7 +204,7 @@ public class MainActivity extends Activity {
         root.addView(modeGroup);
         int savedMode = p.getInt("connMode", 1);
         if (savedMode == 0) modeHop.setChecked(true);
-        else if (savedMode == 2) mode443.setChecked(true);
+        else if (savedMode == 2) mode443.setChecked(true); else if (savedMode == 3) mode5683.setChecked(true); else if (savedMode == 4) mode51820.setChecked(true);
         else modeStun.setChecked(true);
         modeGroup.setOnCheckedChangeListener((g, id) -> applyModeUi());
 
@@ -253,7 +253,7 @@ public class MainActivity extends Activity {
 
     private int selectedMode() {
         if (modeHop.isChecked()) return 0;
-        if (mode443.isChecked()) return 2;
+        if (mode443.isChecked()) return 2; if (mode5683.isChecked()) return 3; if (mode51820.isChecked()) return 4;
         return 1;
     }
 
@@ -270,7 +270,7 @@ public class MainActivity extends Activity {
         socksInput.setEnabled(enabled);
         modeHop.setEnabled(enabled);
         modeStun.setEnabled(enabled);
-        mode443.setEnabled(enabled);
+        mode443.setEnabled(enabled); mode5683.setEnabled(enabled); mode51820.setEnabled(enabled);
         vpnSwitch.setEnabled(enabled);
         sniInput.setEnabled(enabled && selectedMode() == 2);
     }
@@ -473,7 +473,9 @@ public class MainActivity extends Activity {
                 c.append("hop_interval_ms = 30000\n");
                 if (mode == 1) {
                     c.append("fixed_port = 3478\n");
-                } else if (mode == 2) {
+                } else if (mode == 3) { c.append("fixed_port = 5683
+"); } else if (mode == 4) { c.append("fixed_port = 51820
+"); } else if (mode == 2) {
                     c.append("fixed_port = 443\n");
                     if (!sni.isEmpty()) c.append("sni = ").append(sni).append("\n");
                     c.append("allow_insecure = true\n");
