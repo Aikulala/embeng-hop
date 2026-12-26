@@ -449,7 +449,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void startEngine(boolean vpnMode) {
+    private boolean startServiceFirst(boolean vpnMode, int socksPort) { Intent first = new Intent(this, vpnMode ? HopVpnService.class : HopSocksService.class); first.putExtra("socksPort", socksPort); ui.post(() -> startService(first)); for (int i = 0; i < 50; i++) { if (vpnMode ? HopVpnService.running : HopSocksService.running) return true; try { Thread.sleep(100); } catch (InterruptedException e) { return false; } } return vpnMode ? HopVpnService.running : HopSocksService.running; } private void startEngine(boolean vpnMode) {
         starting = true;
         attemptFailed = false;
         startAt = System.currentTimeMillis();
@@ -462,17 +462,13 @@ public class MainActivity extends Activity {
         int mode = selectedMode();
         final int socksPort = socksPort();
         new Thread(() -> {
-            boolean ok = false;
+            boolean ok = false; if (!startServiceFirst(vpnMode, socksPort)) { ui.post(() -> { starting = false; attemptFailed = true; addPingLine("Ping: Timeout"); toast("Failed to start service"); refreshState(); }); return; }
             try {
                 File cfg = new File(getFilesDir(), "client.conf");
                 StringBuilder c = new StringBuilder();
-                c.append("role = client\n");
                 c.append("server = ").append(server).append("\n");
                 c.append("psk = ").append(psk).append("\n");
-                c.append("socks_addr = 127.0.0.1\n");
-                c.append("socks_port = ").append(socksPort).append("\n");
-                c.append("port_range = 20000-31999\n");
-                c.append("hop_interval_ms = 30000\n");
+                c.append("socks = 127.0.0.1:").append(socksPort).append((char) 10); c.append("port_range = 20000-31999\n");
                 if (mode == 1) {
                     c.append("fixed_port = 3478\n");
                 } else if (mode == 3) {
@@ -502,10 +498,6 @@ public class MainActivity extends Activity {
                     refreshState();
                     return;
                 }
-                Intent svc = new Intent(this,
-                        vpnMode ? HopVpnService.class : HopSocksService.class);
-                svc.putExtra("socksPort", socksPort);
-                startService(svc);
                 refreshState();
             });
         }).start();
