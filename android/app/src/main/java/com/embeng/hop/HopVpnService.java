@@ -35,7 +35,7 @@ import android.os.ParcelFileDescriptor;
  * Trafik 127.0.0.1 tidak masuk TUN (loopback di luar route VPN).
  */
 public class HopVpnService extends VpnService {
-    public static final String ACTION_STOP = "com.embeng.hop.STOP";
+    public static final String ACTION_STOP = "com.embeng.hop.STOP"; public static final String ACTION_PREPARE = "com.embeng.hop.PREPARE"; public static final String ACTION_ESTABLISH = "com.embeng.hop.ESTABLISH"; public static volatile boolean prepared; public static volatile String lastError;
     public static volatile boolean running; static volatile boolean protectRequired;
     private static HopVpnService instance;
 
@@ -51,25 +51,25 @@ public class HopVpnService extends VpnService {
             stopSelf();
             return START_NOT_STICKY;
         }
-        int socksPort = intent != null
+        if(intent != null && ACTION_PREPARE.equals(intent.getAction())){ prepared = true; lastError = null; HopLog.add("VPN prepare: instance siap untuk protect"); return START_STICKY; } int socksPort = intent != null
                 ? intent.getIntExtra("socksPort", 1080) : 1080;
         if (running) return START_STICKY;
         HopForeground.start(this, "VPN aktif (TUN -> SOCKS5 lokal)");
         if (!Tun2socks.available()) {
             HopLog.add("libhoptun tidak ada, TUN tidak di-establish");
-            fail();
+            if(lastError == null) lastError = "VPN service gagal"; fail();
             return START_NOT_STICKY;
         }
         ParcelFileDescriptor tun = buildTun();
         if (tun == null) {
             HopLog.add("establish TUN gagal (IPv6 wajib tertangkap)");
-            fail();
+            if(lastError == null) lastError = "VPN service gagal"; fail();
             return START_NOT_STICKY;
         }
         Tun2socks.stop();
         if (!Tun2socks.start(this, tun.detachFd(), socksPort)) {
             HopLog.add("hev gagal start");
-            fail();
+            if(lastError == null) lastError = "VPN service gagal"; fail();
             return START_NOT_STICKY;
         }
         running = true;
@@ -79,7 +79,7 @@ public class HopVpnService extends VpnService {
     }
 
     private void fail() {
-        running = false; protectRequired = false;
+        running = false; protectRequired = false; prepared = false;
         HopNative.stop();
         stopForeground(true);
         stopSelf();
@@ -108,7 +108,7 @@ public class HopVpnService extends VpnService {
 
     private void stopTunnel() {
         boolean was = running;
-        running = false; protectRequired = false;
+        running = false; protectRequired = false; prepared = false;
         Tun2socks.stop();
         HopNative.stop();
         stopForeground(true);
