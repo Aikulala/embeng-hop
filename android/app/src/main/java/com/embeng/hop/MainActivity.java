@@ -33,7 +33,8 @@ import java.util.ArrayList;
 
 /** One-screen English UI. Same preferences, config, services and native
  *  engine as before; no notification. Visible log is Ping only, measured
- *  through the local SOCKS5 port. */
+ *  through the local SOCKS5 port. Modes: 0 hopping 20000-31999,
+ *  1 STUN 3478, 2 UDP 443, 3 UDP 5683 (main), 4 UDP 51820 (backup). */
 public class MainActivity extends Activity {
     private static final int REQ_VPN = 7;
     private EditText serverInput, pskInput, socksInput, sniInput;
@@ -92,7 +93,7 @@ public class MainActivity extends Activity {
         r.setTextColor(Color.rgb(190, 235, 205));
         r.setTextSize(11);
         r.setGravity(Gravity.CENTER);
-        r.setPadding(dp(2), dp(4), dp(2), dp(4));
+        r.setPadding(dp(1), dp(6), dp(1), dp(6));
         r.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         return r;
@@ -117,7 +118,6 @@ public class MainActivity extends Activity {
                 GradientDrawable.Orientation.TOP_BOTTOM,
                 new int[]{Color.rgb(4, 26, 18), Color.rgb(3, 14, 10)}));
 
-        // Symmetric centred header: icon + title, balanced by an equal spacer.
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER);
@@ -147,7 +147,6 @@ public class MainActivity extends Activity {
         header.addView(spacer);
         root.addView(header);
 
-        // Status above the image. Clean at first launch: no Timeout.
         statusView = new TextView(this);
         statusView.setText("Disconnected");
         statusView.setTextColor(Color.rgb(150, 175, 160));
@@ -188,15 +187,18 @@ public class MainActivity extends Activity {
         row.addView(sniInput);
         root.addView(row);
 
-        // Labels mirror the engine: hopping range, STUN port, UDP port.
         modeGroup = new RadioGroup(this);
         modeGroup.setOrientation(LinearLayout.HORIZONTAL);
-        modeHop = radio("Hopping\n20000-31999");
-        modeStun = radio("STUN\n3478");
-        mode443 = radio("UDP\n443");
+        modeHop = radio("Hop");
+        modeStun = radio("STUN 3478");
+        mode443 = radio("UDP 443");
+        mode5683 = radio("UDP 5683");
+        mode51820 = radio("UDP 51820");
         modeGroup.addView(modeHop);
         modeGroup.addView(modeStun);
-        modeGroup.addView(mode443); modeGroup.addView(mode5683); modeGroup.addView(mode51820);
+        modeGroup.addView(mode443);
+        modeGroup.addView(mode5683);
+        modeGroup.addView(mode51820);
         LinearLayout.LayoutParams modeLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         modeLp.topMargin = dp(4);
@@ -204,7 +206,9 @@ public class MainActivity extends Activity {
         root.addView(modeGroup);
         int savedMode = p.getInt("connMode", 1);
         if (savedMode == 0) modeHop.setChecked(true);
-        else if (savedMode == 2) mode443.setChecked(true); else if (savedMode == 3) mode5683.setChecked(true); else if (savedMode == 4) mode51820.setChecked(true);
+        else if (savedMode == 2) mode443.setChecked(true);
+        else if (savedMode == 3) mode5683.setChecked(true);
+        else if (savedMode == 4) mode51820.setChecked(true);
         else modeStun.setChecked(true);
         modeGroup.setOnCheckedChangeListener((g, id) -> applyModeUi());
 
@@ -234,7 +238,6 @@ public class MainActivity extends Activity {
         actionRow.setLayoutParams(actionLp);
         root.addView(actionRow);
 
-        // Clean Ping-only log: transparent, green shadow text, no block.
         logView = new TextView(this);
         logView.setText("");
         logView.setTextColor(Color.rgb(74, 222, 128));
@@ -253,7 +256,9 @@ public class MainActivity extends Activity {
 
     private int selectedMode() {
         if (modeHop.isChecked()) return 0;
-        if (mode443.isChecked()) return 2; if (mode5683.isChecked()) return 3; if (mode51820.isChecked()) return 4;
+        if (mode443.isChecked()) return 2;
+        if (mode5683.isChecked()) return 3;
+        if (mode51820.isChecked()) return 4;
         return 1;
     }
 
@@ -270,7 +275,9 @@ public class MainActivity extends Activity {
         socksInput.setEnabled(enabled);
         modeHop.setEnabled(enabled);
         modeStun.setEnabled(enabled);
-        mode443.setEnabled(enabled); mode5683.setEnabled(enabled); mode51820.setEnabled(enabled);
+        mode443.setEnabled(enabled);
+        mode5683.setEnabled(enabled);
+        mode51820.setEnabled(enabled);
         vpnSwitch.setEnabled(enabled);
         sniInput.setEnabled(enabled && selectedMode() == 2);
     }
@@ -309,9 +316,6 @@ public class MainActivity extends Activity {
 
     private void refreshState() {
         boolean running = HopVpnService.running || HopSocksService.running;
-        if ((starting || running) && false) {
-            if (connectedAt == 0) connectedAt = System.currentTimeMillis();
-        }
         if (starting) {
             setStatus("Connecting", Color.rgb(250, 204, 21));
             toggleBtn.setText("Disconnect");
@@ -364,8 +368,6 @@ public class MainActivity extends Activity {
         }, "ping").start();
     }
 
-    /** SOCKS5 CONNECT to 1.1.1.1:80 through the tunnel, then one HTTP
-     *  HEAD byte. Returns elapsed ms, or -1 on timeout/failure. */
     private long measurePing(int port) {
         long t0 = System.currentTimeMillis();
         try (Socket s = new Socket()) {
@@ -473,9 +475,11 @@ public class MainActivity extends Activity {
                 c.append("hop_interval_ms = 30000\n");
                 if (mode == 1) {
                     c.append("fixed_port = 3478\n");
-                } else if (mode == 3) { c.append("fixed_port = 5683
-"); } else if (mode == 4) { c.append("fixed_port = 51820
-"); } else if (mode == 2) {
+                } else if (mode == 3) {
+                    c.append("fixed_port = 5683\n");
+                } else if (mode == 4) {
+                    c.append("fixed_port = 51820\n");
+                } else if (mode == 2) {
                     c.append("fixed_port = 443\n");
                     if (!sni.isEmpty()) c.append("sni = ").append(sni).append("\n");
                     c.append("allow_insecure = true\n");
@@ -498,7 +502,6 @@ public class MainActivity extends Activity {
                     refreshState();
                     return;
                 }
-                // Plain service, no notification.
                 Intent svc = new Intent(this,
                         vpnMode ? HopVpnService.class : HopSocksService.class);
                 svc.putExtra("socksPort", socksPort);
