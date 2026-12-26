@@ -98,7 +98,7 @@ struct engine {
     int ep;
     ev_t listener_ev; int listener_fd;
     udpsock_t *socks; udpsock_t *cur_sock;
-    session_t *sessions; session_t *client_sess;
+    session_t *sessions; session_t *client_sess; uint64_t next_hello_ms; int hello_tries;
     struct sockaddr_storage server_addr; socklen_t server_len;
     int dest_port;
     uint64_t next_hop_ms; long hop_quota; long bytes_since_hop;
@@ -1425,7 +1425,7 @@ static void rotate_client_session(engine_t *e){
     if(old) free_session(e, old);
     e->client_sess = new_session(e, sid);
     if(!e->client_sess){ e->last_rx_ms = now_ms(); return; }
-    e->client_sess->seq_out = seq_out;
+    e->client_sess->seq_out = seq_out; e->hello_tries = 1; e->next_hello_ms = now_ms() + (uint64_t)rand_range(300, 500);
     e->last_rx_ms = now_ms();
     uint8_t ts[8] = {0};
     send_wire(e, e->client_sess, HOP_PKT_PING, ts, sizeof ts);
@@ -1456,7 +1456,7 @@ static int epoll_timeout_ms(engine_t *e){
         if(e->next_stats_ms && e->next_stats_ms < best)
             best = e->next_stats_ms;
         if(e->cfg->fixed_port <= 0 && e->next_hop_ms < best) best = e->next_hop_ms;
-        if(e->next_keepalive_ms < best) best = e->next_keepalive_ms;
+        if(e->next_keepalive_ms < best) best = e->next_keepalive_ms; if(e->client_sess && !e->client_sess->seen_reply && e->hello_tries < 30 && e->next_hello_ms && e->next_hello_ms < best) best = e->next_hello_ms;
         uint64_t dead = e->last_rx_ms + (uint64_t)e->cfg->dead_peer_ms;
         if(dead < best) best = dead;
         for(udpsock_t *us = e->socks; us; us = us->next)
@@ -1466,7 +1466,7 @@ static int epoll_timeout_ms(engine_t *e){
     uint64_t d = best - t;
     return d > 1000 ? 1000 : (int)d;
 }
-static void tick(engine_t *e){
+static void hello_retry(engine_t *e){ if(!e->client_sess || e->client_sess->seen_reply || e->hello_tries >= 30) return; uint64_t t = now_ms(); if(e->next_hello_ms == 0){ e->next_hello_ms = t + (uint64_t)rand_range(300, 500); return; } if(t < e->next_hello_ms) return; uint8_t ts[8]; put64(ts, t); send_wire(e, e->client_sess, HOP_PKT_PING, ts, sizeof ts); e->hello_tries++; e->next_hello_ms = t + (uint64_t)rand_range(300, 500); } static void tick(engine_t *e){
     uint64_t t = now_ms();
     /* KCP update + drain + flow-control pause */
     for(session_t *s = e->sessions; s; s = s->next){
@@ -1628,7 +1628,7 @@ int hop_run(const hop_config *cfg){
         e.next_keepalive_ms = e.last_tx_ms + rand_range_or(
             (uint32_t)cfg->keepalive_ms_min, (uint32_t)cfg->keepalive_ms_max,
             (uint32_t)cfg->keepalive_ms_min);
-        e.next_stats_ms = now_ms() + 5000;
+        e.next_stats_ms = now_ms() + 5000; e.hello_tries = 1; e.next_hello_ms = now_ms() + (uint64_t)rand_range(300, 500);
         /* hello ping so server learns the session immediately */
         uint8_t ts[8] = {0};
         send_wire(&e, e.client_sess, HOP_PKT_PING, ts, sizeof ts);
@@ -1666,7 +1666,7 @@ int hop_run(const hop_config *cfg){
             }
         }
         flush_graveyard(&e);
-        tick(&e);
+        tick(&e); hello_retry(&e);
         flush_graveyard(&e);
     }
     fprintf(stderr, "[hop] stop auth_fail=%lu\n", e.auth_fail);
