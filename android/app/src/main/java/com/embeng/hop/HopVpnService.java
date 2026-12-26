@@ -36,16 +36,16 @@ import android.os.ParcelFileDescriptor;
  */
 public class HopVpnService extends VpnService {
     public static final String ACTION_STOP = "com.embeng.hop.STOP";
-    public static volatile boolean running;
+    public static volatile boolean running; static volatile boolean protectRequired;
     private static HopVpnService instance;
 
     public static boolean protectFd(int fd) {
         HopVpnService s = instance;
-        return s == null || s.protect(fd);
+        return s != null ? s.protect(fd) : !protectRequired;
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int id) {
-        instance = this;
+        instance = this; protectRequired = true;
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             stopTunnel();
             stopSelf();
@@ -79,7 +79,7 @@ public class HopVpnService extends VpnService {
     }
 
     private void fail() {
-        running = false;
+        running = false; protectRequired = false;
         HopNative.stop();
         stopForeground(true);
         stopSelf();
@@ -108,7 +108,7 @@ public class HopVpnService extends VpnService {
 
     private void stopTunnel() {
         boolean was = running;
-        running = false;
+        running = false; protectRequired = false;
         Tun2socks.stop();
         HopNative.stop();
         stopForeground(true);
