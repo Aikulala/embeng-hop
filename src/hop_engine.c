@@ -1337,7 +1337,7 @@ static void on_listener(engine_t *e){
 static udpsock_t *new_udp_sock(engine_t *e, int family){
     int fd = socket(family, SOCK_DGRAM, 0);
     if(fd < 0) return NULL;
-    if(g_protect_cb && !e->cfg->is_server) g_protect_cb(fd);
+    if(g_protect_cb && !e->cfg->is_server && !g_protect_cb(fd)){ close(fd); return NULL; }
     int bufsz = 4 * 1024 * 1024;
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufsz, sizeof bufsz);
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufsz, sizeof bufsz);
