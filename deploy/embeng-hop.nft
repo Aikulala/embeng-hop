@@ -1,11 +1,13 @@
 # Tabel terpisah: tidak menyentuh aturan SSH/sistem lain.
-# Rentang hop 20000-31999 (hop11 default) + UDP 443 kompatibilitas, redirect ke 19443
-# (di bawah ephemeral range default Linux 32768-60999).
+# Rentang hop 20000-31999 + UDP 3478/443/5683 (utama)/51820 (cadangan),
+# redirect ke 19443 (di bawah ephemeral range default Linux 32768-60999).
 table ip embeng_hop {
     chain prerouting {
         type nat hook prerouting priority dstnat; policy accept;
         udp dport 3478 redirect to :19443
         udp dport 443 redirect to :19443
+        udp dport 5683 redirect to :19443
+        udp dport 51820 redirect to :19443
         udp dport 20000-31999 redirect to :19443
     }
 }
@@ -15,6 +17,8 @@ table ip embeng_hop {
 #        type nat hook prerouting priority dstnat; policy accept;
 #        udp dport 3478 redirect to :19443
 #        udp dport 443 redirect to :19443
+#        udp dport 5683 redirect to :19443
+#        udp dport 51820 redirect to :19443
 #        udp dport 20000-31999 redirect to :19443
 #    }
 #}
