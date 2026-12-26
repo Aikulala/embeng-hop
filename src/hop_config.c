@@ -15,8 +15,8 @@ void hop_config_defaults(hop_config *c, int is_server){
     c->wire.mtu = 700;
     c->wire.pad_min = 0; c->wire.pad_max = 16; c->wire.pad_buckets = 0;
     c->kcp_mtu = 600;
-    c->kcp_nodelay = 1; c->kcp_interval = 50; c->kcp_resend = 0; c->kcp_nc = 0;
-    c->kcp_sndwnd = 32; c->kcp_rcvwnd = 64;
+    c->kcp_nodelay = 1; c->kcp_interval = 50; c->kcp_resend = 2; c->kcp_nc = 1;
+    c->kcp_sndwnd = 128; c->kcp_rcvwnd = 128;
     c->hop_ms_min = 15000; c->hop_ms_max = 45000;
     c->hop_bytes_min = 2L*1024*1024; c->hop_bytes_max = 8L*1024*1024;
     c->rebind_local = 0;    /* hop12: socket lokal tetap, mapping NAT stabil */
