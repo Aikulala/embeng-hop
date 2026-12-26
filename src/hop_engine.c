@@ -76,7 +76,7 @@ struct session {
     uint8_t frag_buf[HOP_MAX_DATAGRAM + 64]; size_t frag_len[16]; uint64_t frag_ms;
     uint32_t next_frag_id;
     uint64_t last_seen_ms;
-    engine_t *eng;
+    int pace_gap_ms; uint64_t pace_next_ms; int pace_ack_streak; unsigned long long pace_tx_err_seen; engine_t *eng;
     session_t *next;
 };
 typedef struct udpsock {
@@ -92,7 +92,7 @@ typedef struct dns_req {
     struct addrinfo *res; int err;
     struct dns_req *next;
 } dns_req_t;
-enum { PACE_RATE_BPS = 500000, PACE_BURST_BYTES = 1400, PACE_QUEUE_MAX = 1024 }; typedef struct pace_pkt { uint8_t pkt[HOP_MAX_DATAGRAM]; int len; uint8_t type; struct sockaddr_storage dst; socklen_t dl; struct pace_pkt *next; } pace_pkt_t; struct engine {
+enum { PACE_RATE_BPS = 500000, PACE_BURST_BYTES = 1400, PACE_QUEUE_MAX = 1024 }; typedef struct pace_pkt { uint8_t pkt[HOP_MAX_DATAGRAM]; int len; uint8_t type; uint64_t sid; struct sockaddr_storage dst; socklen_t dl; struct pace_pkt *next; } pace_pkt_t; struct engine {
     const hop_config *cfg;
     hop_wire_cfg wire;
     int ep;
@@ -379,7 +379,7 @@ static void note_tx_err(engine_t *e, const char *reason, int err,
                    e->cfg->is_server ? e->cfg->listen_port : e->dest_port);
     }
 }
-static void pace_refill(engine_t *e) {     uint64_t t = now_ms();     if (!e->pace_last_ms) { e->pace_tokens = PACE_BURST_BYTES; e->pace_last_ms = t; return; }     if (t > e->pace_last_ms) {         e->pace_tokens += (double)(t - e->pace_last_ms) * PACE_RATE_BPS / 1000.0;         if (e->pace_tokens > PACE_BURST_BYTES) e->pace_tokens = PACE_BURST_BYTES;         e->pace_last_ms = t;     } } static void pace_send_one(engine_t *e, const uint8_t *pkt, int n, uint8_t type,                           const struct sockaddr_storage *dst, socklen_t dl) {     ssize_t r = sendto(e->cur_sock->fd, pkt, (size_t)n, 0, (const struct sockaddr *)dst, dl);     if (r != n) { note_tx_err(e, "sendto", errno, type, (size_t)n); return; }     e->last_tx_ms = now_ms();     e->bytes_since_hop += (uint64_t)n;     e->udp_tx++;     (void)type; } static void pace_drain(engine_t *e) {     pace_refill(e);     while (e->pace_head && e->pace_tokens >= (double)e->pace_head->len) {         pace_pkt_t *p = e->pace_head;         e->pace_head = p->next;         if (!e->pace_head) e->pace_tail = NULL;         e->pace_len--;         e->pace_tokens -= (double)p->len;         pace_send_one(e, p->pkt, p->len, p->type, &p->dst, p->dl);         free(p);     } } static void send_wire(engine_t *e, session_t *s, uint8_t type,
+static void pace_refill(engine_t *e) {     uint64_t t = now_ms();     if (!e->pace_last_ms) { e->pace_tokens = PACE_BURST_BYTES; e->pace_last_ms = t; return; }     if (t > e->pace_last_ms) {         e->pace_tokens += (double)(t - e->pace_last_ms) * PACE_RATE_BPS / 1000.0;         if (e->pace_tokens > PACE_BURST_BYTES) e->pace_tokens = PACE_BURST_BYTES;         e->pace_last_ms = t;     } } static void pace_send_one(engine_t *e, const uint8_t *pkt, int n, uint8_t type,                           const struct sockaddr_storage *dst, socklen_t dl) {     ssize_t r = sendto(e->cur_sock->fd, pkt, (size_t)n, 0, (const struct sockaddr *)dst, dl);     if (r != n) { note_tx_err(e, "sendto", errno, type, (size_t)n); return; }     e->last_tx_ms = now_ms();     e->bytes_since_hop += (uint64_t)n;     e->udp_tx++;     (void)type; } static void pace_drain(engine_t *e){ pace_refill(e); for(;;){ pace_pkt_t **pp = &e->pace_head; pace_pkt_t *p = NULL; session_t *ps = NULL; while(*pp){ session_t *cand = find_session(e, (*pp)->sid); if(!cand){ pace_pkt_t *dead = *pp; *pp = dead->next; e->pace_len--; free(dead); continue; } int blocked = 0; for(pace_pkt_t *q = e->pace_head; q && q != *pp; q = q->next) if(q->sid == (*pp)->sid){ blocked = 1; break; } if(!blocked && e->pace_tokens >= (double)(*pp)->len && now_ms() >= cand->pace_next_ms){ p = *pp; ps = cand; break; } pp = &(*pp)->next; } if(!p) break; *pp = p->next; if(!e->pace_head) e->pace_tail = NULL; else { pace_pkt_t *tail = e->pace_head; while(tail->next) tail = tail->next; e->pace_tail = tail; } e->pace_len--; e->pace_tokens -= (double)p->len; pace_send_one(e, p->pkt, p->len, p->type, &p->dst, p->dl); ps->pace_next_ms = now_ms() + (uint64_t)ps->pace_gap_ms; free(p); } } static void send_wire(engine_t *e, session_t *s, uint8_t type,
                       const uint8_t *payload, size_t len){
     uint8_t pkt[HOP_MAX_DATAGRAM];
     errno = 0;
@@ -394,7 +394,7 @@ static void pace_refill(engine_t *e) {     uint64_t t = now_ms();     if (!e->pa
         dst = (void*)&e->server_addr; dl = e->server_len;
     }
     if(!e->cur_sock){ note_tx_err(e, "no_socket", 0, type, len); return; }
-    pace_refill(e); if(!e->pace_head && e->pace_tokens >= (double)n){ e->pace_tokens -= (double)n; pace_send_one(e, pkt, n, type, (const struct sockaddr_storage*)dst, dl); return; } if(e->pace_len >= PACE_QUEUE_MAX){ note_tx_err(e,"pace_queue_full",ENOBUFS,type,(size_t)n); return; } pace_pkt_t *pp = malloc(sizeof(*pp)); if(!pp){ note_tx_err(e,"pace_oom",ENOMEM,type,(size_t)n); return; } memcpy(pp->pkt, pkt, (size_t)n); pp->len = n; pp->type = type; memset(&pp->dst, 0, sizeof pp->dst); memcpy(&pp->dst, dst, dl); pp->dl = dl; pp->next = NULL; if(e->pace_tail) e->pace_tail->next = pp; else e->pace_head = pp; e->pace_tail = pp; e->pace_len++; return;
+    pace_refill(e); if(!e->pace_head && e->pace_tokens >= (double)n && now_ms() >= s->pace_next_ms){ e->pace_tokens -= (double)n; pace_send_one(e, pkt, n, type, (const struct sockaddr_storage*)dst, dl); s->pace_next_ms = now_ms() + (uint64_t)s->pace_gap_ms; return; } if(e->pace_len >= PACE_QUEUE_MAX){ note_tx_err(e,"pace_queue_full",ENOBUFS,type,(size_t)n); return; } pace_pkt_t *pp = malloc(sizeof(*pp)); if(!pp){ note_tx_err(e,"pace_oom",ENOMEM,type,(size_t)n); return; } memcpy(pp->pkt, pkt, (size_t)n); pp->len = n; pp->type = type; pp->sid = s->sid; memset(&pp->dst, 0, sizeof pp->dst); memcpy(&pp->dst, dst, dl); pp->dl = dl; pp->next = NULL; if(e->pace_tail) e->pace_tail->next = pp; else e->pace_head = pp; e->pace_tail = pp; e->pace_len++; return;
 }
 static int kcp_output(const char *buf, int len, ikcpcb *kcp, void *user){
     (void)kcp;
@@ -965,7 +965,7 @@ static void on_assoc_readable(engine_t *e, assoc_t *a){
 static session_t *new_session(engine_t *e, uint64_t sid){
     session_t *s = calloc(1, sizeof *s);
     if(!s) return NULL;
-    s->sid = sid; s->eng = e; s->last_seen_ms = now_ms();
+    s->sid = sid; s->eng = e; s->last_seen_ms = now_ms(); s->pace_gap_ms = 150;
     s->ev.kind = EV_UDP; s->ev.obj = s;
     if(e->cfg->is_server){
         /* seq s->c mulai dari waktu: sesudah restart server counter
@@ -1080,7 +1080,7 @@ static int on_udp_packet(engine_t *e, udpsock_t *us){
     s->last_seen_ms = now_ms();
     switch(type){
     case HOP_PKT_KCP:
-        ikcp_input(s->kcp, (const char*)payload, (long)plen);
+        for(size_t off = 0; off + 24 <= plen;){ uint8_t cmd = payload[off + 4]; uint32_t seglen = (uint32_t)payload[off + 20] | ((uint32_t)payload[off + 21] << 8) | ((uint32_t)payload[off + 22] << 16) | ((uint32_t)payload[off + 23] << 24); if(cmd == 82){ if(e->udp_tx_err != s->pace_tx_err_seen){ s->pace_tx_err_seen = e->udp_tx_err; s->pace_ack_streak = 0; s->pace_gap_ms = 150; } else if(s->pace_gap_ms > 0 && ++s->pace_ack_streak >= 2){ s->pace_gap_ms /= 2; if(s->pace_gap_ms < 5) s->pace_gap_ms = 0; s->pace_ack_streak = 0; } } if(seglen > plen) break; off += 24 + seglen; } ikcp_input(s->kcp, (const char*)payload, (long)plen);
         drain_kcp(e, s);
         break;
     case HOP_PKT_UDP:
@@ -1400,7 +1400,7 @@ static void reset_client_session(engine_t *e){
                      e->cfg->kcp_resend, e->cfg->kcp_nc);
     }
     s->kcp_in.off = s->kcp_in.len = 0;
-    s->seen_reply = 0;
+    s->seen_reply = 0; s->pace_gap_ms = 150; s->pace_next_ms = 0; s->pace_ack_streak = 0;
     memset(&s->replay, 0, sizeof s->replay);
     logf_(e, "sesi direset (server restart terdeteksi)");
 }
