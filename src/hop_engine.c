@@ -1456,7 +1456,7 @@ static int epoll_timeout_ms(engine_t *e){
         if(e->next_stats_ms && e->next_stats_ms < best)
             best = e->next_stats_ms;
         if(e->cfg->fixed_port <= 0 && e->next_hop_ms < best) best = e->next_hop_ms;
-        if(e->next_keepalive_ms < best) best = e->next_keepalive_ms; if(e->client_sess && !e->client_sess->seen_reply && e->hello_tries < 30 && e->next_hello_ms && e->next_hello_ms < best) best = e->next_hello_ms;
+        if(e->next_keepalive_ms < best){ best = e->next_keepalive_ms; } if(e->client_sess && !e->client_sess->seen_reply && e->hello_tries < 30 && e->next_hello_ms && e->next_hello_ms < best){ best = e->next_hello_ms; }
         uint64_t dead = e->last_rx_ms + (uint64_t)e->cfg->dead_peer_ms;
         if(dead < best) best = dead;
         for(udpsock_t *us = e->socks; us; us = us->next)
@@ -1466,7 +1466,7 @@ static int epoll_timeout_ms(engine_t *e){
     uint64_t d = best - t;
     return d > 1000 ? 1000 : (int)d;
 }
-static void hello_retry(engine_t *e){ if(!e->client_sess || e->client_sess->seen_reply || e->hello_tries >= 30) return; uint64_t t = now_ms(); if(e->next_hello_ms == 0){ e->next_hello_ms = t + (uint64_t)rand_range_or(300, 500, 400); return; } if(t < e->next_hello_ms) return; uint8_t ts[8]; hop_put64(ts, t); send_wire(e, e->client_sess, HOP_PKT_PING, ts, sizeof ts); e->hello_tries++; e->next_hello_ms = t + (uint64_t)rand_range_or(300, 500, 400); } static void tick(engine_t *e){
+static void hello_retry(engine_t *e){ if(!e->client_sess || e->client_sess->seen_reply || e->hello_tries >= 30) return; uint64_t t = now_ms(); if(e->next_hello_ms == 0){ e->next_hello_ms = t + (uint64_t)rand_range_or(300, 500, 400); return; } if(t < e->next_hello_ms) return; uint8_t ts[8]; uint64_t tt = t; for(int i = 7; i >= 0; i--){ ts[i] = (uint8_t)tt; tt = tt / 256; }send_wire(e, e->client_sess, HOP_PKT_PING, ts, sizeof ts); e->hello_tries++; e->next_hello_ms = t + (uint64_t)rand_range_or(300, 500, 400); } static void tick(engine_t *e){
     uint64_t t = now_ms();
     /* KCP update + drain + flow-control pause */
     for(session_t *s = e->sessions; s; s = s->next){
